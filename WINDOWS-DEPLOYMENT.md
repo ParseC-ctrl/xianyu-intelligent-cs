@@ -4,7 +4,7 @@
 
 Docker Desktop 本身需要 Linux 容器后端。默认后端可能使用 WSL 2；如果机器支持、并且希望连底层也不使用 WSL，可选择 Docker Desktop 的 Hyper-V 后端（具体取决于 Windows 版本、虚拟化能力和 Docker Desktop 安装方式）。先确认 Docker Desktop 可运行且为 Linux 容器模式，再执行本项目命令。参考 [Docker Desktop Windows 安装文档](https://docs.docker.com/desktop/setup/install/windows-install/)。不要选择 Windows containers。
 
-本文件只适用于 Docker Desktop 的 `desktop-linux` context。原 WSL 原生 Docker Engine 部署保留在 [WINDOWS-DEPLOYMENT-WSL.md](WINDOWS-DEPLOYMENT-WSL.md)。两个引擎的数据卷不互通；首次切换时不要删除、覆盖或假定自动迁移旧数据。请先阅读下方“已有数据迁移”。
+本文件适用于 Docker Desktop 的 `desktop-linux` context。不同 Docker 引擎的数据卷互不相通；迁移时不要删除、覆盖或假定已有数据会自动迁移。
 
 ## 前置条件
 
@@ -64,7 +64,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps
 docker --context desktop-linux compose --env-file config/customer.env -f compose.customer.yml -f compose.desktop.yml ps
 ```
 
-不要执行 `docker compose down -v`、删除数据卷、覆盖主密钥或重置已有管理员。旧版 `Start-XianyuIntelligentCs.ps1`、`Update-XianyuIntelligentCs.ps1` 属于 WSL 原生部署，不是 Desktop 脚本。
+不要执行 `docker compose down -v`、删除数据卷、覆盖主密钥或重置已有管理员。
 
 ## 已有数据迁移
 
@@ -73,6 +73,10 @@ docker --context desktop-linux compose --env-file config/customer.env -f compose
 由 Windows Agent 在用户指定迁移目标后执行：先确认旧、新 context 和项目，停止旧客服并停止旧容器；保留旧卷、旧配置与 `.local/windows-admin.json`，离线备份卷和这两份私有文件并验证备份可读。只在确认 Desktop 目标卷为空且没有需要保留的部署后，恢复备份，保留目录权限及原加密主密钥和管理员凭据。不要把任何备份放入 Git、公开路径或发到聊天。确认两边不会同时连接同一闲鱼号，检查本地管理员、知识库和模型配置；旧 Cookie 是否有效须由用户自行核验或重新扫码。迁移需要一次访问旧环境，完成后日常启动不依赖旧 WSL 发行版。
 
 已有卷而找不到原 `config/customer.env` 时脚本会停止，不会自动生成替代密钥。目标已经有数据或凭据不匹配时，不要覆盖或重置，先保留双方数据并确认迁移方案。
+
+## Mac 开发与 Windows 更新
+
+Mac 上在正式代码的干净 Git 分支开发并验证，然后推送公开仓库的 `main`。未读消息同步实验及真实 FAQ、Excel、凭据、聊天数据只保存在本地，不进入公开提交。Windows 在实际部署目录运行 `Start-DockerDesktop.ps1`，选择 2 更新代码、重建并启动；如果脚本检测到代码修改或 Git 异常，先保留现场并排查，不强制覆盖本地文件。
 
 ## Windows Agent 验收
 

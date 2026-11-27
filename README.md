@@ -4,7 +4,7 @@
 
 ## 部署与开发
 
-Windows 本地部署请先阅读 [WINDOWS-DEPLOYMENT.md](WINDOWS-DEPLOYMENT.md)，Agent 开始前读取 [AGENTS.md](AGENTS.md)。Windows 默认使用 Docker Desktop 和 PowerShell，Linux 容器模式下直接运行客服专用 Compose；旧 WSL 原生部署的说明另见 `WINDOWS-DEPLOYMENT-WSL.md`。
+Windows 本地部署请先阅读 [WINDOWS-DEPLOYMENT.md](WINDOWS-DEPLOYMENT.md)，Agent 开始前读取 [AGENTS.md](AGENTS.md)。Windows 默认使用 Docker Desktop 和 PowerShell，Linux 容器模式下直接运行客服专用 Compose。
 
 ```bash
 python3 scripts/setup-customer.py
@@ -30,3 +30,7 @@ Excel 和真实店铺 FAQ 由使用者自行保存在本地 `deployment-assets/`
 迁移已有数据前请先阅读 Windows 文档的“已有数据迁移”，保留原卷、主密钥和管理员凭据。
 
 Windows Docker Desktop 使用 `Start-DockerDesktop.ps1`：无参数显示启动／更新菜单，也可用 `-Start` 启动、`-Update` 更新并重建，详见 Windows 部署文档。
+
+## 日常开发与更新
+
+在 Mac 上开发并验证，在公开仓库的干净分支提交并推送；Windows 在自己的部署目录运行 `Start-DockerDesktop.ps1`，选择更新，脚本将拉取、重建并启动容器。真实 FAQ、Excel、密钥与运行数据只保存在本机，不提交公开仓库。未读消息同步实验代码继续保留在本地，未经明确授权不得发布。

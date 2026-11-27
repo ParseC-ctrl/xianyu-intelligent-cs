@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mac (including Colima) and Windows WSL2 share this Linux-container deployment.
+# Mac (including Colima) and Linux use this customer-service deployment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if docker compose version >/dev/null 2>&1; then
@@ -7,7 +7,7 @@ if docker compose version >/dev/null 2>&1; then
 elif command -v docker-compose >/dev/null 2>&1; then
   compose=(docker-compose)
 else
-  printf '%s\n' '缺少 Docker Compose，请在当前 Linux/WSL2 环境安装 docker-compose-plugin，或使用已有兼容的 docker-compose；Windows 部署见 WINDOWS-DEPLOYMENT.md。' >&2
+  printf '%s\n' '缺少 Docker Compose，请在当前 Mac/Linux 环境安装 Docker Compose；Windows 部署见 WINDOWS-DEPLOYMENT.md。' >&2
   exit 1
 fi
 if [[ ! -f config/customer.env ]]; then

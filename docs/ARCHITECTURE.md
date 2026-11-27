@@ -82,7 +82,7 @@ flowchart LR
 ### 5. 部署与运行环境
 - 系统的完整运行依赖 Linux 内核接口（特别是 Worker 进程管理、Linux `/proc` 资源采样、`pidfd`、`fcntl`、`setsid` 与 `RLIMIT_AS` 地址空间限制）；
 - 两种生产部署方式：**Docker Compose（推荐）** 与 **Ubuntu 原生安装（支持 x86_64 与 ARM64/aarch64 架构，适用于 Ubuntu 22.04、24.04 及 Debian 12）**；
-- Windows 宿主机通过 WSL2 内原生 Docker Engine 搭配 Linux 文件系统运行完整后端，不支持 Windows 原生直接运行全部服务。
+- Windows 宿主机通过 Docker Desktop 的 Linux 容器运行完整后端，不支持用 Windows 原生 Python 直接运行全部服务。
 
 ### 6. 版本探测与平台更新架构
 - **低频版本探测协调**：由服务端 `update_probe.py` 协调，默认每 6 小时（`SAAS_UPDATE_CHECK_INTERVAL_SECONDS=21600`）异步查询一次发布源。采用全站共享数据库缓存与租约机制，防止多标签页与多用户重复发起外部请求；网页前端仅在可见时每 5 分钟读取本地版本缓存并驱动徽标提示，探测过程不执行静默下载或安装；

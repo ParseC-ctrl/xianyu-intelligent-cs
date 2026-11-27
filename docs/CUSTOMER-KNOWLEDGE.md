@@ -12,7 +12,7 @@
 
 ## macOS 与 Windows
 
-完整后端需要 Linux 内核。在 macOS 使用 Colima 或 Docker Desktop；在 Windows 使用 Docker Desktop 和 PowerShell（具体步骤见根目录 `WINDOWS-DEPLOYMENT.md`）；旧 WSL 原生部署可参照 `WINDOWS-DEPLOYMENT-WSL.md`。两个宿主机运行相同的 Dockerfile、Python 依赖与配置，服务端不使用宿主机绝对路径。Apple Silicon 和常见 Windows x86_64 需要分别构建对应架构镜像；不能直接把 ARM64 镜像当作 x86_64 镜像使用。
+完整后端需要 Linux 内核。在 macOS 使用 Colima 或 Docker Desktop；在 Windows 使用 Docker Desktop 和 PowerShell（具体步骤见根目录 `WINDOWS-DEPLOYMENT.md`）。两个宿主机运行相同的 Dockerfile、Python 依赖与配置，服务端不使用宿主机绝对路径。Apple Silicon 和常见 Windows x86_64 需要分别构建对应架构镜像；不能直接把 ARM64 镜像当作 x86_64 镜像使用。
 
 macOS 或 Linux 首次启动运行 `bash scripts/customer.sh start`；Windows 使用 `Start-DockerDesktop.ps1`。工作台地址为 `http://127.0.0.1:4173/xianyu-intelligent-cs/`。先创建本地管理员。`config/customer.env` 中的加密主密钥与管理员凭据须保密，不进入 Git。停止运行 `bash scripts/customer.sh stop`；状态与日志分别用 `status`、`logs`。
 

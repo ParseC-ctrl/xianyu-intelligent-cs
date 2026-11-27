@@ -1,6 +1,6 @@
 # 生产部署指南
 
-本文档介绍两种部署方式：**Docker Compose（推荐）**与 **Ubuntu 原生安装**。Windows 用户使用 WSL2 内原生 Docker Engine 运行同一套 Docker 部署，客服专用版本以根目录 WINDOWS-DEPLOYMENT.md 为准。
+本文档介绍两种部署方式：**Docker Compose（推荐）**与 **Ubuntu 原生安装**。Windows 客服专用版使用 Docker Desktop 和 PowerShell，具体以根目录 WINDOWS-DEPLOYMENT.md 为准。
 
 ## 部署方式一：Docker Compose（推荐）
 
@@ -41,7 +41,7 @@ sudo bash deploy/docker-install.sh
 - **信任来源**：只信任源码包内置的公钥（`deploy/update-signing.pub`）；脚本绝不从外部自动下载替换公钥。首次下载源码包本身不验证外置签名，后续网页升级时由内置更新器自动核验签名。
 - **脚本重跑与升级边界**：检测到既有受管安装后，脚本只校验并启动既有容器（`docker start` 保留原镜像与配置），不会重新构建镜像，也不会替换或升级已有镜像。因此，**旧版未接入内置启动器的 Docker 容器无法通过重新运行脚本自动迁移**。若需升级基础镜像或切换至新机制，需由维护者在维护窗口停止旧容器后重新构建启动。
 - **重跑不加载新配置**：已安装实例，重复运行安装脚本或执行 `docker start` 均不会把当前目录或 `config/saas.env` 的新配置应用到容器。修改环境变量、端口映射或数据挂载后，`docker start` 或 `docker compose restart` 都不会加载新容器配置。更改配置需由维护者在维护窗口按实际运行镜像、挂载关系人工重建容器。
-- **运行环境限制**：安装脚本只支持 Linux Bash 与本地 Linux Docker 引擎；不支持远程 Docker 上下文，请在真实 Linux 文件系统路径中执行（Windows 请用 WSL2 的 Linux 环境）。
+- **运行环境限制**：安装脚本只支持 Linux Bash 与本地 Linux Docker 引擎；不支持远程 Docker 上下文，请在真实 Linux 文件系统路径中执行（Windows 客服专用版请使用 Docker Desktop 部署入口）。
 - **超时与诊断**：容器启动与更新就绪验收默认超时为 300 秒（可用 `--timeout` 参数调整）；排查可查看 `docker compose logs`。
 
 安装成功后访问：
@@ -135,11 +135,9 @@ sudo xianyu-intelligent-cs doctor
 
 ---
 
-## Windows 上使用 WSL2 原生 Docker Engine
+## Windows 客服专用部署
 
-当前 Windows 较旧，采用目标 WSL2 发行版内安装 Docker Engine、Buildx 和 Compose 插件的方式，无需 Docker Desktop。完整安装、systemd/非 systemd 启动分支、localhost 访问和恢复检查见 [Windows 部署文档](../WINDOWS-DEPLOYMENT.md)。
-
-客服专用版本使用 `compose.customer.yml` 与 `scripts/customer.sh`；通用部署功能继续保留。命令在 WSL 的 Linux 文件系统内运行，不在 PowerShell 或 Git Bash 中直接运行 Linux 安装脚本。后端和 Worker 依赖 Linux 的 `/proc`、`resource`、`setsid`、`fcntl` 和资源限制，不能改用 Windows 原生 Python 替代完整服务。
+Windows 使用 Docker Desktop 的 Linux 容器。首次部署与日常更新使用 [Windows 部署文档](../WINDOWS-DEPLOYMENT.md) 中的 `Start-DockerDesktop.ps1`；无需在 Windows 内直接执行 Linux 安装脚本。完整服务依赖 Linux 内核接口，由容器提供运行环境。
 
 ---
 
