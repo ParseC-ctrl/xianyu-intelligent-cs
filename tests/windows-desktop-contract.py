@@ -99,6 +99,21 @@ esac
         assert '--validate' in (root/'sync.log').read_text()
         conflict = run('-Start','-Update')
         assert conflict.returncode != 0 and 'Choose either -Start or -Update' in conflict.stdout, conflict.stdout
-        print('Docker Desktop launcher: setup, menu, update, FAQ source and volume safeguards passed (mocked Docker/Git).')
+        calls_before = calls()
+        sync_before = (root/'sync.log').read_text()
+        (bins/'python.exe').unlink()
+        stopped = run('-Stop')
+        assert stopped.returncode == 0 and '项目容器已停止' in stopped.stdout, stopped.stdout
+        assert calls().count(' stop') == 1 and calls().count(' up ') == calls_before.count(' up '), calls()
+        assert (root/'sync.log').read_text() == sync_before
+        assert (project/'config/customer.env').exists() and (root/'volume').exists()
+        menu_stop = subprocess.run([PWSH,'-NoProfile','-File',str(project/'Start-DockerDesktop.ps1')],
+                                   cwd=project, env=env, input='3\n\n', text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        assert menu_stop.returncode == 0 and '停止项目' in menu_stop.stdout, menu_stop.stdout
+        assert calls().count(' stop') == 2 and (root/'sync.log').read_text() == sync_before
+        invalid = run('-Stop','-Update')
+        assert invalid.returncode != 0 and '-Stop cannot be combined' in invalid.stdout, invalid.stdout
+        print('Docker Desktop launcher: setup, start, update, stop, FAQ and volume safeguards passed (mocked Docker/Git).')
     finally:
         server.shutdown(); server.server_close()

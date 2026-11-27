@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$Start,
+    [switch]$Stop,
     [switch]$Build,
     [switch]$Update,
     [switch]$Initialize,
@@ -43,17 +44,20 @@ function Run-Docker([string[]]$Arguments) {
 }
 try {
     if ($Start -and $Update) { throw 'Choose either -Start or -Update.' }
+    if ($Stop -and ($Start -or $Update -or $Build -or $Initialize -or $SeedKnowledge -or $FaqSource -or $PSBoundParameters.ContainsKey('AccountKey'))) { throw '-Stop cannot be combined with start, update, build or FAQ options.' }
     if ($PSBoundParameters.Count -eq 0) {
         Write-Host '1. 启动项目'
         Write-Host '2. 更新代码、重新构建并启动'
-        $selection = Read-Host '请选择 1 或 2（回车选择 1）'
+        Write-Host '3. 停止项目'
+        $selection = Read-Host '请选择 1、2 或 3（回车选择 1）'
         if ($selection -eq '2') { $Update = $true }
-        elseif ($selection -and $selection -ne '1') { throw '选择无效，请输入 1 或 2。' }
+        elseif ($selection -eq '3') { $Stop = $true }
+        elseif ($selection -and $selection -ne '1') { throw '选择无效，请输入 1、2 或 3。' }
     }
     if ($SeedKnowledge -and -not $Initialize) { throw '-SeedKnowledge requires -Initialize.' }
     if ($AccountKey -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw 'Invalid account key.' }
     $script:Docker = (Get-Command docker.exe -ErrorAction Stop).Source
-    $script:Python = Get-LocalPython
+    if (-not $Stop) { $script:Python = Get-LocalPython }
     Push-Location -LiteralPath $Project
     $LocationPushed = $true
     New-Item -ItemType Directory -Path '.local' -Force | Out-Null
@@ -65,6 +69,7 @@ try {
     for ($i = 0; $i -lt 60; $i++) {
         $osType = & $script:Docker --context desktop-linux info --format '{{.OSType}}' 2>$null
         if ($LASTEXITCODE -eq 0 -and ($osType -join '').Trim() -eq 'linux') { $ready = $true; break }
+        if ($Stop) { throw 'Docker Desktop Linux engine is unavailable; cannot verify or stop the project.' }
         if ($i -eq 0) {
             $desktopCandidates = @(
                 (Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'),
@@ -78,6 +83,13 @@ try {
     }
     if (-not $ready) { throw 'Docker Desktop Linux engine is not ready. Start Docker Desktop and select Linux containers.' }
     Run-Docker @('compose', 'version')
+    if ($Stop) {
+        if (-not (Test-Path -LiteralPath 'config\customer.env' -PathType Leaf)) { throw 'Project configuration not found. Preserve existing data and check the deployment path.' }
+        $files = @('--env-file','config/customer.env','-f','compose.customer.yml','-f','compose.desktop.yml')
+        Run-Docker (@('compose') + $files + @('stop'))
+        Run-Docker (@('compose') + $files + @('ps'))
+        Write-Host '项目容器已停止，数据和配置已保留。Docker Desktop 仍在运行。'
+    } else {
     if ($Update) {
         $git = (Get-Command git.exe -ErrorAction Stop).Source
         $root = (& $git rev-parse --show-toplevel 2>$null)
@@ -137,6 +149,7 @@ try {
     Write-Host "Workbench: $origin/xianyu-intelligent-cs/"
     Write-Host 'Docker Desktop deployment ready. Customer service remains stopped until manually started.'
     if (-not $NoBrowser) { Start-Process "$origin/xianyu-intelligent-cs/" }
+    }
 } catch {
     $ExitCode = 1
     Write-Host ("Deployment failed: " + $_.Exception.Message) -ForegroundColor Red
