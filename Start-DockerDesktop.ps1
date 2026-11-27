@@ -1,6 +1,7 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
+    [switch]$Start,
     [switch]$Build,
     [switch]$Update,
     [switch]$Initialize,
@@ -41,6 +42,14 @@ function Run-Docker([string[]]$Arguments) {
     Invoke-Checked $script:Docker (@('--context', 'desktop-linux') + $Arguments)
 }
 try {
+    if ($Start -and $Update) { throw 'Choose either -Start or -Update.' }
+    if ($PSBoundParameters.Count -eq 0) {
+        Write-Host '1. 启动项目'
+        Write-Host '2. 更新代码、重新构建并启动'
+        $selection = Read-Host '请选择 1 或 2（回车选择 1）'
+        if ($selection -eq '2') { $Update = $true }
+        elseif ($selection -and $selection -ne '1') { throw '选择无效，请输入 1 或 2。' }
+    }
     if ($SeedKnowledge -and -not $Initialize) { throw '-SeedKnowledge requires -Initialize.' }
     if ($AccountKey -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw 'Invalid account key.' }
     $script:Docker = (Get-Command docker.exe -ErrorAction Stop).Source
@@ -92,6 +101,10 @@ try {
     if (-not $hasVolume -and -not $Initialize) { throw 'No existing data volume in Docker Desktop. Use -Initialize for an intentional new deployment; see migration documentation for existing data.' }
     if (-not $hasConfig) { Run-Python @('scripts/setup-customer.py') }
     if ($Initialize -and $hasVolume -and -not (Test-Path -LiteralPath '.local\windows-admin.json' -PathType Leaf)) { throw 'Existing volume but local administrator credential file is missing. Preserve data and recover existing credentials.' }
+    if ($Update -and -not $FaqSource -and -not (Test-Path -LiteralPath '.local\faq-sync.json')) {
+        $defaultFaq = Join-Path $Project 'deployment-assets\customer-faq-updates.json'
+        if (Test-Path -LiteralPath $defaultFaq -PathType Leaf) { $FaqSource = $defaultFaq }
+    }
     if ($FaqSource -and -not (Test-Path -LiteralPath $FaqSource -PathType Leaf)) { throw 'Private FAQ source is not available; existing data was preserved.' }
     if (-not $FaqSource -and (Test-Path -LiteralPath '.local\faq-sync.json')) { Run-Python @('scripts/sync-local-faqs.py', '--validate') }
     $files = @('--env-file','config/customer.env','-f','compose.customer.yml','-f','compose.desktop.yml')

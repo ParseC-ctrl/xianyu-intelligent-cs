@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as temp:
         shutil.copy(ROOT / name, project / name)
     shutil.copy(ROOT / 'scripts/setup-customer.py', project / 'scripts/setup-customer.py')
     (project / 'scripts/windows-initialize.py').write_text('from pathlib import Path\nPath(".local/windows-admin.json").write_text("{}")\n')
-    (project / 'scripts/sync-local-faqs.py').write_text('print("fake local sync")\n')
+    (project / 'scripts/sync-local-faqs.py').write_text('import os,sys\nfrom pathlib import Path\np=Path(os.environ["MOCK_SYNC_LOG"])\nwith p.open("a") as f: f.write(" ".join(sys.argv[1:])+"\\n")\nif "--configure" in sys.argv: Path(".local/faq-sync.json").write_text("{}")\n')
     bins = root / 'bin'; bins.mkdir()
     (bins / 'python.exe').symlink_to(sys.executable)
     docker = bins / 'docker.exe'
@@ -58,6 +58,7 @@ esac
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = dict(os.environ, PATH=str(bins)+os.pathsep+os.environ['PATH'],
                DOCKER_LOG=str(root/'docker.log'), MOCK_VOLUME=str(root/'volume'),
+               MOCK_SYNC_LOG=str(root/'sync.log'),
                SAAS_CUSTOMER_WEB_PORT=str(server.server_port),
                ProgramFiles=str(root), LOCALAPPDATA=str(root))
     def run(*args):
@@ -83,9 +84,21 @@ esac
         assert not (project/'config/customer.env').exists()
         assert calls().count(' up ') == before.count(' up ')
         (project/'config/customer.env').write_text('SAAS_CUSTOMER_WEB_PORT=4173\nSAAS_AI_MASTER_KEY=fixture\n')
+        (project/'deployment-assets').mkdir()
+        (project/'deployment-assets/customer-faq-updates.json').write_text('{"faqs":[]}')
         updated = run('-Update')
         assert updated.returncode == 0, updated.stdout
         assert calls().count(' up -d --build') == 2, calls()
-        print('Docker Desktop launcher: setup, update and existing-volume key safeguards passed (mocked Docker/Git).')
+        assert '--configure' in (root/'sync.log').read_text()
+        menu = subprocess.run([PWSH,'-NoProfile','-File',str(project/'Start-DockerDesktop.ps1')],
+                              cwd=project, env=env, input='2\n\n', text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        assert menu.returncode == 0 and '更新代码、重新构建并启动' in menu.stdout, menu.stdout
+        assert calls().count(' up -d --build') == 3, calls()
+        assert (root/'sync.log').read_text().count('--configure') == 1
+        assert '--validate' in (root/'sync.log').read_text()
+        conflict = run('-Start','-Update')
+        assert conflict.returncode != 0 and 'Choose either -Start or -Update' in conflict.stdout, conflict.stdout
+        print('Docker Desktop launcher: setup, menu, update, FAQ source and volume safeguards passed (mocked Docker/Git).')
     finally:
         server.shutdown(); server.server_close()

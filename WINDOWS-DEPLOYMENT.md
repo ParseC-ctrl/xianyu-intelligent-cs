@@ -50,13 +50,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps
 
 ```powershell
 # 启动已有容器，不重新构建
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps1 -Start
 
 # 拉取远程 main，重新构建并启动，随后合并已配置的私有 FAQ
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-DockerDesktop.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps1 -Update
 ```
 
-脚本会等待 Docker Desktop 引擎就绪；如尚未运行，请先打开 Docker Desktop。更新要求 Git 的 `main` 分支、受信任的 origin、没有已跟踪文件的未提交修改，并只允许 fast-forward；出错时保留现有配置和数据，不强制覆盖。工作台浏览器自动打开，可加 `-NoBrowser`；自动化调用加 `-NoPause`。首次配置或更换 FAQ 文件时向更新脚本传 `-FaqSource` 和 `-AccountKey`。
+在资源管理器右键 `Start-DockerDesktop.ps1` 选择“使用 PowerShell 运行”，或不带参数运行，选择 1 启动、2 更新并启动。脚本会等待 Docker Desktop 引擎就绪；如尚未运行，请先打开 Docker Desktop。更新要求 Git 的 `main` 分支、受信任的 origin、没有已跟踪文件的未提交修改，并只允许 fast-forward；出错时保留现有配置和数据，不强制覆盖。工作台浏览器自动打开，可加 `-NoBrowser`；自动化调用加 `-NoPause`。首次更新时，若尚无同步配置且项目内存在 `deployment-assets/customer-faq-updates.json`，自动配置并同步到 `default` 账户。若资料在其他位置或店铺不是 `default`，使用 `-FaqSource` 和 `-AccountKey` 指定；以后自动沿用已保存的配置。
 
 如需仅重建本地当前代码（不拉取）：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps1 -Build`。查看状态：
 
