@@ -4,7 +4,7 @@
 
 ## 部署与开发
 
-Windows 本地部署请先阅读 [WINDOWS-DEPLOYMENT.md](WINDOWS-DEPLOYMENT.md)，Agent 开始前读取 [AGENTS.md](AGENTS.md)。当前 Windows 使用 WSL2 内原生 Docker Engine + Compose 插件，无需 Docker Desktop，使用 `compose.customer.yml`，不使用通用 Compose 启动客服版本。
+Windows 本地部署请先阅读 [WINDOWS-DEPLOYMENT.md](WINDOWS-DEPLOYMENT.md)，Agent 开始前读取 [AGENTS.md](AGENTS.md)。Windows 默认使用 Docker Desktop 和 PowerShell，Linux 容器模式下直接运行客服专用 Compose；旧 WSL 原生部署的说明另见 `WINDOWS-DEPLOYMENT-WSL.md`。
 
 ```bash
 python3 scripts/setup-customer.py
@@ -27,6 +27,6 @@ Excel 和真实店铺 FAQ 由使用者自行保存在本地 `deployment-assets/`
 
 保留 **GPL-3.0-only** 许可证，见 [LICENSE](LICENSE) 和 [LICENSING.md](LICENSING.md)。Worker 来源及版权见 [worker/NOTICE.md](worker/NOTICE.md)。公开发布继续遵循继承的许可证。
 
-从早期私有版本迁移到公开历史的部署用户，请先阅读 Windows 文档第 10 节，保留数据和配置，避免强制合并旧历史。
+迁移已有数据前请先阅读 Windows 文档的“已有数据迁移”，保留原卷、主密钥和管理员凭据。
 
-Windows 日常启动可使用根目录 `Start-XianyuIntelligentCs.ps1`，支持右键运行和 PowerShell 命令两种入口，详见 Windows 部署文档第 12 节。
+Windows Docker Desktop 日常启动使用 `Start-DockerDesktop.ps1`，拉取并重建使用 `Update-DockerDesktop.ps1`，详见 Windows 部署文档。

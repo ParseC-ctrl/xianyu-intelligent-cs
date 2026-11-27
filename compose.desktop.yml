@@ -1,0 +1,5 @@
+# Docker Desktop: do not restore the marketplace worker automatically on startup.
+services:
+  customer:
+    environment:
+      SAAS_RESTORE_WORKERS: "0"
