@@ -256,11 +256,15 @@ def main() -> None:
             "failure_count": 0, "session": {"state": "VALID", "updated_at": 200},
             "mtop_token": {"state": "VALID", "updated_at": 200},
             "websocket": {"state": "REGISTERED", "updated_at": 200}, "secret": "must-not-leak"}
+        renewal_payload["history"] = [
+            {"event": "renewal_failed", "at": 100, "code": "response_invalid", "secret": "must-not-leak"},
+            {"event": "unknown", "at": 101, "code": "ok"}]
         raw_renewal = json.dumps(renewal_payload)
         app.write_secret(user_id, "auth_status.json", raw_renewal, "failed-shop")
         with patch.object(app, "bot_status", return_value={"running": True}):
             observed = client.get("/api/bot/status", headers=failed_headers)
         assert observed.status_code == 200, observed.text
+        assert observed.json()["auth_history"] == [{"event": "renewal_failed", "at": 100, "code": "response_invalid"}]
         assert observed.json()["auth_renewal"] == {"last_success_at": 123, "next_attempt_at": 456,
             "failure_code": "ok", "needs_scan": False, "needs_verification": False, "paused": False}
         assert app.read_secret(user_id, "auth_status.json", "failed-shop") == raw_renewal

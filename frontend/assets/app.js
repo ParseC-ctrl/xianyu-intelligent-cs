@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-intelligent-cs";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261103-01";
+  const ASSET_VERSION = "20261204-01";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -466,6 +466,7 @@
       key: String(account.key),
       name: String(account.name || ""),
       status: String(account.status || "unconfigured"),
+      running: bot.running === true,
       enabled: account.enabled !== false,
       last_error_code: String(account.last_error_code || ""),
       last_verified_at: account.last_verified_at || null,
@@ -479,8 +480,10 @@
     const key = String(state.activeAccountKey || fromBot?.key || "default");
     state.activeAccountKey = key;
     const existing = state.accounts.find((item) => item.key === key);
-    if (existing && fromBot) Object.assign(existing, fromBot);
-    else if (fromBot) state.accounts.push(fromBot);
+    if (fromBot?.key === key) {
+      if (existing) Object.assign(existing, fromBot);
+      else state.accounts.push(fromBot);
+    }
     if (!state.accounts.some((item) => item.key === key)) {
       state.accounts.unshift({ key, name: key === "default" ? "默认店铺" : "店铺账号", status: "unconfigured", enabled: true });
     }
@@ -489,7 +492,6 @@
   }
 
   function renderAccountSwitcher() {
-    if (state.customerServiceOnly) { renderAccountTabs(); return; }
     const current = currentAccount();
     const enabledAccounts = state.accounts.filter((account) => account.enabled !== false);
     const pageSize = Math.max(1, Number(state.shopAccountsPageSize || 5));
@@ -509,6 +511,7 @@
         ? Object.assign({}, account, { last_error_code: liveAuthCode || liveSyncCode })
         : account;
       const status = accountStatusLabel(effectiveAccount);
+      const running = active && state.bot ? state.bot.running : account.running;
       const count = active && state.products.length ? state.products.length : Number(account.product_count || account.products_count || 0);
       const sync = account.last_sync_at ? formatDate(account.last_sync_at) : "--";
       const label = accountLabel(account);
@@ -522,15 +525,15 @@
       const needsReconnect = ["expired", "session_expired", "cookie_expired", "cookie_invalid", "cookie_incomplete", "restricted", "account_restricted", "verification_required", "degraded", "waiting_login"].includes(healthCode);
       return '<article class="shop-card' + (active ? " is-current" : "") + toneClass + '" data-account-key="' + esc(account.key) + '">' +
         '<button class="shop-card-main" type="button" data-account-switch="' + esc(account.key) + '" aria-label="' + esc(switchLabel) + '" title="' + esc(switchLabel) + '"' + (active ? ' aria-current="true"' : "") + '>' +
-        '<span class="shop-card-avatar">' + esc(label.slice(0, 1)) + '</span><span class="shop-card-copy"><strong>' + esc(label) + '</strong><small>' + esc(account.key === "default" ? "默认账号" : "已绑定账号") + '</small></span></button>' +
+        '<span class="shop-card-avatar">' + esc(label.slice(0, 1)) + '</span><span class="shop-card-copy"><strong>' + esc(label) + '</strong><small>' + esc(state.customerServiceOnly ? (running ? "客服运行中" : "客服未启动") : account.key === "default" ? "默认账号" : "店铺账号") + '</small></span></button>' +
         '<span class="badge ' + statusBadge + '">' + esc(active ? "当前 · " + status : status) + '</span>' +
         '<div class="shop-card-meta"><span><svg class="icon"><use href="' + ICONS + 'box"></use></svg>' + esc(count ? count + " 个商品" : "暂无商品") + '</span><span><svg class="icon"><use href="' + ICONS + 'clock"></use></svg>' + esc(sync === "--" ? "等待首次同步" : "最近同步 " + sync) + '</span></div>' +
-        '<div class="shop-card-actions">' +
+        (state.customerServiceOnly ? '' : '<div class="shop-card-actions">' +
         '<button class="button button-secondary button-compact" type="button" data-shop-action="check" data-shop-key="' + esc(account.key) + '" aria-label="检测' + esc(label) + '" title="重新检测"><span>检测</span></button>' +
         '<button class="button ' + (needsReconnect ? "button-primary" : "button-secondary") + ' button-compact" type="button" data-shop-action="reconnect" data-shop-key="' + esc(account.key) + '" aria-label="重连' + esc(label) + '" title="重新连接"><span>重新连接</span></button>' +
         '<button class="button button-secondary button-compact" type="button" data-account-rename="' + esc(account.key) + '" aria-label="修改' + esc(label) + '名称" title="修改名称"><span>改名</span></button>' +
         '<button class="button button-secondary button-danger-soft button-compact" type="button" data-account-delete="' + esc(account.key) + '" aria-label="' + esc(deleteLabel) + '" title="' + esc(deleteLabel) + '"><span>断开</span></button>' +
-        '</div></article>';
+        '</div>') + '</article>';
     }).join("") : '<div class="automation-empty">还没有店铺账号，先添加一个店铺。</div>';
     const list = $("#shopAccountsPanelList");
     if (list) list.innerHTML = markup;
@@ -557,11 +560,6 @@
   function renderAccountTabs() {
     const host = $("#accountTabs");
     if (!host) return;
-    if (state.customerServiceOnly) {
-      host.setAttribute("aria-label", "当前闲鱼账号");
-      host.innerHTML = '<span class="account-tab is-active"><span class="account-tab-avatar">' + esc(accountLabel(currentAccount()).slice(0, 1)) + '</span><span class="account-tab-name">' + esc(accountLabel(currentAccount())) + '</span></span>';
-      return;
-    }
     const accounts = state.accounts.filter((account) => account.enabled !== false);
     host.setAttribute("aria-label", "当前店铺：" + accountLabel(currentAccount()));
     const tabs = accounts.map((account) => {
@@ -2245,9 +2243,10 @@
 
   function disconnectCustomerAccount() {
     const context = captureAccountContext();
-    text("#confirmTitle", "断开闲鱼账号");
-    text("#confirmMessage", "断开后停止接收与自动回复买家消息。再次使用需要重新扫码连接。");
-    text("#confirmAction", "确认断开");
+    const secondary = context.accountKey !== "default";
+    text("#confirmTitle", secondary ? "移除当前店铺" : "断开闲鱼账号");
+    text("#confirmMessage", secondary ? "将停止「" + accountLabel(currentAccount()) + "」的客服并从店铺列表移除。" : "断开后停止接收与自动回复买家消息。再次使用需要重新扫码连接。");
+    text("#confirmAction", secondary ? "确认移除" : "确认断开");
     state.confirmAction = () => runManualReplyDestructiveAction(async () => {
       if (!accountContextMatches(context)) return;
       await prepareManualReplyForDestructiveAction(context.accountKey);
@@ -2255,7 +2254,10 @@
       if (!accountContextMatches(context)) return;
       await accountScopedApi(context, "/api/bot/accounts/" + encodeURIComponent(context.accountKey), { method: "DELETE" });
       if (!accountContextMatches(context)) return;
-      if (context.accountKey !== "default") { state.activeAccountKey = "default"; persistAccountKey("default"); }
+      if (secondary) {
+        state.accounts = state.accounts.filter((item) => item.key !== context.accountKey);
+        state.activeAccountKey = "default"; persistAccountKey("default");
+      }
       state.accountEpoch += 1; state.bot = null; state.config = null;
       resetAiState(); resetAccountInboxState({ restorePreferences: true });
       await refreshState();
@@ -3517,7 +3519,7 @@
     state.qrLogin.message = "";
     renderQrLogin();
     try {
-      if (completed?.account?.key && completed.account.key !== state.activeAccountKey) {
+      if (!state.customerServiceOnly && completed?.account?.key && completed.account.key !== state.activeAccountKey) {
         state.activeAccountKey = String(completed.account.key);
         persistAccountKey(state.activeAccountKey);
       }
@@ -3680,13 +3682,14 @@
       renderQrLogin();
       return;
     }
+    const initial = captureAccountContext();
     try {
       await ensureConnectionAccount();
     } catch (error) {
       showToast(error.message || "无法创建新的店铺连接", "error");
       return;
     }
-    if (!state.me || state.qrLogin.operation) return;
+    if (!state.me || state.qrLogin.operation || (initial.accountKey && !accountContextMatches(initial))) return;
     const accountKey = String(state.activeAccountKey || "default");
     const previousId = state.qrLogin.loginId;
     const previousAccount = state.qrLogin.accountKey;
@@ -4036,9 +4039,12 @@
       || accounts[0]?.key
       || state.activeAccountKey
       || "default";
+    if (state.customerServiceOnly && state.bot && preferred !== state.activeAccountKey) {
+      await switchShopAccount(preferred);
+      return state.accounts;
+    }
     state.activeAccountKey = preferred;
     ensureCurrentAccount();
-    renderAccountSwitcher();
     return state.accounts;
   }
 
@@ -4077,6 +4083,12 @@
     state.bot = null;
     state.automation = { rules: [], deliveries: [], running: false, strategy: "standard", rules_enabled: true, ai_enabled: true };
     resetAiState();
+    if (state.customerServiceOnly) {
+      text("#materialKnowledgeStatus", "");
+      text("#sizeChartStatus", "");
+      $("#sizeChartFile").value = "";
+      formMessage("#materialFaqMessage", "");
+    }
     resetReplyRuleForm();
     state.attention = [];
     state.summary = null;
@@ -4115,9 +4127,11 @@
     state.templateEditorOpenGeneration += 1;
     state.templateEditor = { editingId: "", productIds: [] };
     state.cardsEditor = { editingId: "", mode: "import" };
-    const preserveViews = new Set(["shops", "orders", "settings", "ops", "goods", "templates", "cards", "auto-reply", "chat", "ai-config", "common-service"]);
+    const preserveViews = new Set(["catalog", "shops", "orders", "settings", "ops", "goods", "templates", "cards", "auto-reply", "chat", "ai-config", "common-service"]);
     const returnView = preserveViews.has(state.view) ? state.view : "home";
     renderAccountSwitcher();
+    renderAiConfig();
+    renderShopStatus();
     renderOverview();
     renderChat();
     renderOrders();
@@ -4179,6 +4193,7 @@
       formMessage(message, "店铺备注不能超过 160 个字");
       return;
     }
+    const context = captureAccountContext();
     setBusy(button, true);
     try {
       const result = await api("/api/bot/accounts", {
@@ -4187,12 +4202,13 @@
       });
       const account = result?.account;
       if (!account?.key) throw new ApiError("店铺账号创建结果无效");
-      const previous = state.activeAccountKey;
+      if (!accountContextMatches(context)) return;
       await loadAccounts().catch(() => {});
+      if (!accountContextMatches(context)) return;
       if (!state.accounts.some((item) => item.key === account.key)) state.accounts.push(account);
-      state.activeAccountKey = previous;
       if (input) input.value = "";
       await switchShopAccount(account.key);
+      if (state.activeAccountKey !== account.key || !state.me) return;
       showView("shops");
       await startXianyuLogin();
     } catch (error) {
@@ -4319,7 +4335,7 @@
   const CUSTOMER_API_METHODS = {
     "/api/auth/capabilities": ["GET"], "/api/auth/login": ["POST"], "/api/auth/logout": ["POST"],
     "/api/auth/password": ["POST"], "/api/auth/register": ["POST"], "/api/auth/bootstrap": ["POST"],
-    "/api/me": ["GET"], "/api/config": ["GET"], "/api/bot/status": ["GET"], "/api/bot/accounts": ["GET"],
+    "/api/me": ["GET"], "/api/config": ["GET"], "/api/bot/status": ["GET"], "/api/bot/accounts": ["GET", "POST"],
     "/api/bot/start": ["POST"], "/api/bot/stop": ["POST"],
     "/api/bot/login/start": ["POST"], "/api/bot/login/complete": ["POST"],
     "/api/bot/conversations": ["GET"], "/api/bot/messages": ["GET"], "/api/bot/messages/reply": ["POST"],
@@ -4351,7 +4367,7 @@
     document.body.classList.toggle("customer-service-only", state.customerServiceOnly);
     $$("[data-customer-only]").forEach((node) => { node.hidden = !state.customerServiceOnly; });
     $$("[data-customer-admin-only]").forEach((node) => { node.hidden = !state.customerServiceOnly || !isPlatformAdmin(); });
-    const hidden = "#customerSyncProducts, #customerPause, #customerCatalogSettingsCard, [data-panel=chat] .sub-tabs-bar, [data-panel=ai-config] .sub-tabs-bar, .sidebar-bottom [data-view], .version-badge-container, [data-panel=shops] .shops-main, [data-panel=shops] .page-head-actions, #checkCookieButton, #manualReplyInput, #manualReplyFile, #manualReplyDropzone, #manualReplySend, #replyMessage, #quickRepliesBar, #quickRepliesDialog, .ai-knowledge-card, .ai-test-console, #aiStoreForm .ai-form-section:nth-child(2), #aiOpenTemplates, #settingsDocsBtn";
+    const hidden = "#customerSyncProducts, #customerPause, #customerCatalogSettingsCard, [data-panel=chat] .sub-tabs-bar, [data-panel=ai-config] .sub-tabs-bar, .sidebar-bottom [data-view], .version-badge-container, [data-panel=shops] .shop-resources-card, #checkCookieButton, #manualReplyInput, #manualReplyFile, #manualReplyDropzone, #manualReplySend, #replyMessage, #quickRepliesBar, #quickRepliesDialog, .ai-knowledge-card, .ai-test-console, #aiStoreForm .ai-form-section:nth-child(2), #aiOpenTemplates, #settingsDocsBtn";
     $$(hidden).forEach((node) => node.toggleAttribute("data-customer-hidden", state.customerServiceOnly));
     $$("[data-view]").forEach((node) => {
       if (!node.classList.contains("sidebar-logo") && !CUSTOMER_VIEWS.has(node.dataset.view)) node.toggleAttribute("data-customer-hidden", state.customerServiceOnly);
@@ -4422,7 +4438,7 @@
     text("#shopLastSync", lastSync ? formatDate(lastSync) : "--");
     const renewal = bot.auth_renewal || {};
     const renewalTime = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? formatDate(new Date(Number(value) * 1000).toISOString()) : "";
-    const renewalErrors = { cookie_expired: "登录已失效，需要重新扫码", session_expired: "登录已失效，需要重新扫码", cookie_invalid: "登录凭证无效，需要重新扫码", cookie_incomplete: "登录凭证不完整，需要重新扫码", risk_control: "平台风控，已暂停自动尝试", verification_required: "平台要求安全验证", account_restricted: "账号受限，请在闲鱼 App 检查", network_error: "网络异常，等待退避重试", platform_busy: "平台繁忙，等待退避重试", timeout: "请求超时，等待退避重试", token_unavailable: "暂未获得消息令牌", response_invalid: "续期响应无效" };
+    const renewalErrors = { cookie_expired: "登录已失效，需要重新扫码", session_expired: "登录已失效，需要重新扫码", cookie_invalid: "登录凭证无效，需要重新扫码", cookie_incomplete: "登录凭证不完整，需要重新扫码", risk_control: "平台风控，已暂停自动尝试", verification_required: "平台要求安全验证", account_restricted: "账号受限，请在闲鱼 App 检查", network_error: "网络异常，等待退避重试", platform_busy: "平台繁忙，等待退避重试", timeout: "请求超时，等待退避重试", token_unavailable: "暂未获得消息令牌，等待重试", response_invalid: "暂未确认登录状态，等待重试" };
     const renewalCode = String(renewal.failure_code || "ok");
     text("#shopLastAuthorization", renewalTime(bot.last_authorized_at) || "暂无授权时间记录");
     text("#shopLastRenewal", renewalTime(renewal.last_success_at) || "暂无成功续期记录");
@@ -4430,11 +4446,22 @@
     const nextRenewal = renewalTime(renewal.next_attempt_at);
     text("#shopNextRenewal", renewal.paused ? "已暂停，无自动续期计划" : nextRenewal ? (Number(renewal.next_attempt_at) * 1000 < Date.now() ? "等待现有调度执行" : nextRenewal) : "等待现有调度安排");
     text("#shopRenewalFailure", renewalCode === "ok" ? "暂无异常" : renewalErrors[renewalCode] || "认证暂时异常（" + renewalCode + "）");
+    const history = $("#shopAuthHistory");
+    const records = Array.isArray(bot.auth_history) ? bot.auth_history : [];
+    history.closest("details").hidden = records.length === 0;
+    history.replaceChildren(...records.slice().reverse().map((record) => {
+      const item = document.createElement("li");
+      const reason = renewalErrors[record.code] || "等待重试";
+      const label = { renewed: "续期成功", disconnected: "消息连接中断", renewal_failed: "续期重试", auth_required: "授权暂停" }[record.event];
+      item.textContent = [renewalTime(record.at), label, record.code === "ok" ? "" : reason].filter(Boolean).join(" · ");
+      return item;
+    }));
+    text("#customerDisconnect", currentAccountKey() === "default" ? "断开账号" : "移除店铺");
     const renewalNotice = $("#shopRenewalNotice");
     if (renewalNotice) {
       renewalNotice.hidden = !(renewal.needs_scan || renewal.needs_verification);
-      text("#shopRenewalNoticeTitle", renewal.needs_scan ? "需要重新扫码登录" : "需要先完成账号验证");
-      text("#shopRenewalNoticeMessage", renewal.needs_scan ? "自动续期已暂停。请点击扫码连接，使用闲鱼 App 重新授权；页面不会自动反复尝试登录。" : "请先在闲鱼 App 检查并完成验证，再按需扫码连接。系统已暂停自动尝试。");
+      text("#shopRenewalNoticeTitle", renewal.needs_scan ? "需要重新扫码登录" : renewalCode === "risk_control" ? "平台请求受限" : "需要先完成账号验证");
+      text("#shopRenewalNoticeMessage", renewal.needs_scan ? "自动续期已暂停。请点击扫码连接，使用闲鱼 App 重新授权；页面不会自动反复尝试登录。" : renewalCode === "risk_control" ? "平台暂时限制了连接，自动尝试已暂停。" : "请先在闲鱼 App 检查并完成验证，再按需扫码连接。");
     }
 
     $("#shopConnectionBadge").textContent = statusLabel;
@@ -9951,7 +9978,7 @@
     // Restore a non-default shop only when the browser explicitly selected
     // it before.  This keeps the first paint compatible with older servers
     // while still making account choice durable per signed-in owner.
-    if (stored && stored !== "default") {
+    if (state.customerServiceOnly || (stored && stored !== "default")) {
       try {
         await loadAccounts();
       } catch (error) {
@@ -10063,7 +10090,7 @@
     if (view === "shops") {
       renderAccountSwitcher();
       if (state.customerServiceOnly) void loadCustomerCatalog();
-      if (!state.customerServiceOnly) loadAccounts().catch((error) => {
+      loadAccounts().catch((error) => {
         if (error?.status !== 404) showToast(error.message || "店铺列表暂时无法读取", "error");
       });
       if (!state.customerServiceOnly) void loadShopResources({ silent: true });
@@ -11647,7 +11674,7 @@
     });
     $$("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => closeDialog(button.dataset.closeDialog)));
     document.addEventListener("click", (event) => {
-      if (state.customerServiceOnly && event.target.closest("[data-open-shop-add], [data-shop-action], [data-account-rename], [data-account-delete], [data-account-switch]")) { event.preventDefault(); return; }
+      if (state.customerServiceOnly && event.target.closest("[data-shop-action], [data-account-rename], [data-account-delete]")) { event.preventDefault(); return; }
       const shopAddTrigger = event.target.closest("[data-open-shop-add]");
       if (shopAddTrigger) {
         event.preventDefault();

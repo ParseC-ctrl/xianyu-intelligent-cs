@@ -1134,6 +1134,7 @@ class XianyuLive:
             session_state = {"risk_control": "UNKNOWN", "verification_required": "SECURITY_CHECK"}.get(code, "EXPIRED")
             state = self.auth_state_store.update(
                 phase="NEEDS_HUMAN",
+                event="auth_required",
                 session=session_state,
                 mtop_token="DEGRADED",
                 websocket="DEGRADED" if self.ws is not None else "DISCONNECTED",
@@ -2401,6 +2402,7 @@ class XianyuLive:
             websocket=("REGISTERED" if self._has_live_websocket() else "DISCONNECTED"),
             failure_code=code,
             failure_class=failure_class,
+            event="renewal_failed",
             failure_count=self.token_consecutive_failures,
             next_retry_at=self.next_token_refresh_at,
             needs_human=False,
@@ -2479,6 +2481,7 @@ class XianyuLive:
                     failure_count=0,
                     next_retry_at=self.next_token_refresh_at,
                     last_renewed_at=refreshed_at,
+                    event="renewed",
                     needs_human=False,
                 )
                 logger.info("Token刷新成功")
@@ -5552,27 +5555,9 @@ class XianyuLive:
 
             except websockets.exceptions.ConnectionClosed:
                 logger.warning("WebSocket连接已关闭")
-                if not self.connection_restart_flag and not self.authentication_failure_code:
-                    self._set_auth_state(
-                        phase="DEGRADED",
-                        websocket="DEGRADED",
-                        failure_code="network_error",
-                        failure_class="TRANSIENT",
-                        failure_count=max(1, self.token_consecutive_failures),
-                        needs_human=False,
-                    )
 
             except Exception as e:
                 logger.error("连接发生错误: {}", type(e).__name__)
-                if not self.authentication_failure_code:
-                    self._set_auth_state(
-                        phase="DEGRADED",
-                        websocket="DEGRADED",
-                        failure_code="network_error",
-                        failure_class="TRANSIENT",
-                        failure_count=max(1, self.token_consecutive_failures),
-                        needs_human=False,
-                    )
 
             finally:
                 self.connection_ready.clear()
@@ -5642,6 +5627,13 @@ class XianyuLive:
                     )
                     logger.info("主动重启连接，立即重连...")
                 else:
+                    if not asyncio.current_task().cancelling():
+                        self._set_auth_state(
+                            phase="DEGRADED", websocket="DEGRADED",
+                            failure_code="network_error", failure_class="TRANSIENT",
+                            failure_count=max(1, self.token_consecutive_failures),
+                            needs_human=False, event="disconnected",
+                        )
                     logger.info("等待5秒后重连...")
                     await asyncio.sleep(5)
 

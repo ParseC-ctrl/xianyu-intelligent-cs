@@ -11,6 +11,18 @@ from utils.xianyu_utils import generate_device_id
 
 
 class AuthStateStoreTests(unittest.TestCase):
+    def test_history_retains_only_recent_safe_events_across_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "auth_status.json"
+            store = AuthStateStore(path)
+            for tick in range(1, 12):
+                store.update(event="renewed", failure_code="ok", last_renewed_at=tick, now=tick)
+            store.update(event="renewal_failed", failure_code="response_invalid", now=12)
+            store.update(websocket="REGISTERED", now=13)
+            history = AuthStateStore(path).read()["history"]
+            self.assertEqual([entry["at"] for entry in history], list(range(5, 13)))
+            self.assertEqual(history[-1], {"at": 12, "event": "renewal_failed", "code": "response_invalid"})
+
     def test_legacy_needs_human_status_is_migrated_without_platform_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "auth_status.json"
@@ -97,7 +109,7 @@ class AuthStateStoreTests(unittest.TestCase):
             }
             path.write_text(json.dumps(payload), encoding="utf-8")
 
-            self.assertEqual(AuthStateStore(str(path)).read(), {**payload, "last_renewed_at": 0.0})
+            self.assertEqual(AuthStateStore(str(path)).read(), {**payload, "last_renewed_at": 0.0, "history": []})
 
     def test_last_success_is_preserved_across_failure_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -178,6 +190,7 @@ class AuthStateStoreTests(unittest.TestCase):
                     "next_retry_at",
                     "failure_count",
                     "last_renewed_at",
+                    "history",
                 },
             )
             for forbidden in (

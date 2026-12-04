@@ -106,6 +106,7 @@ from platform_update import (
 import records
 from shop_sync import (
     CANONICAL_STATUS_CODES,
+    account_ref,
     ShopSyncError,
     clear_connection as clear_shop_connection,
     load_verified_snapshot,
@@ -1854,10 +1855,14 @@ def _shop_account_payload(row, user_id: int | None = None):
         if auth_state["needs_human"]:
             status = "degraded" if auth_state["code"] in {"risk_control", "verification_required"} else "expired"
             last_error_code = auth_state["code"]
+        elif auth_state["phase"] == "DEGRADED" and not last_error_code:
+            status = "degraded"
+            last_error_code = auth_state["code"]
     return {
         "id": int(row["id"]),
         "key": str(row["account_key"]),
         "platform": str(row["platform"]),
+        "running": user_id is not None and worker_manager.is_running(user_id, str(row["account_key"])),
         "name": str(row["display_name"] or ""),
         "status": status,
         "enabled": bool(row["enabled"]),
@@ -2775,6 +2780,7 @@ def _run_shop_sync_inner(
         # worker paused. Clearing its stale failure must not depend on starting AI.
         if replace_cookie and code == "verified":
             key = str(account["account_key"]) if account is not None else "default"
+            write_secret(uid, "mtop_cookies.json", "{}", key)
             _clear_auth_status(uid, key)
             write_secret(uid, "connection_receipt.json", json.dumps({"authorized_at": time.time()}), key)
 
@@ -4019,6 +4025,7 @@ def get_bot_status(
     result["runtime_state"] = str(runtime["state"]) if runtime else "stopped"
     auth_state = _read_auth_status(user["id"], account_key)
     result["auth_code"] = auth_state["code"]
+    result["auth_history"] = auth_state.get("history", [])
     result["auth_phase"] = auth_state["phase"]
     result["auth_failure_class"] = auth_state["failure_class"]
     result["auth_layers"] = {
@@ -4136,7 +4143,7 @@ def create_shop_account(body: ShopAccountIn, user=Depends(Auth.current_user)):
         runtime = db.persist_worker_runtime(
             user["id"],
             row["id"],
-            desired_state="running",
+            desired_state="stopped" if _env_true("SAAS_KNOWLEDGE_ONLY", "0") else "running",
             mode="rules",
             state="waiting_login",
             pid=None,
@@ -4270,7 +4277,11 @@ def delete_shop_account(account_key: str, user=Depends(Auth.current_user)):
                 _clear_auth_status(user["id"], key)
             except OSError:
                 pass
-            updated = db.update_shop_account(user["id"], account_id=row["id"], status="unconfigured")
+            # The slot keeps its seller identity alongside its local conversations.
+            updated = db.update_shop_account(
+                user["id"], account_id=row["id"], status="unconfigured", last_error_code="",
+                last_verified_at=None, last_sync_at=None,
+            )
             return {"ok": True, "disconnected": True, "account": _shop_account_payload(updated, user["id"])}
         updated = db.disable_shop_account(user["id"], row["id"])
         return {"ok": True, "account": _shop_account_payload(updated, user["id"])}
@@ -5573,16 +5584,14 @@ def complete_xianyu_login(
     _require_permission(user, "shop.configure")
     account_key = str(account["account_key"])
     worker_paused = False
-    # Dedicated knowledge mode establishes a login only. Starting replies is
-    # always an explicit rules_ai action after knowledge/config verification.
-    # Retain the upstream reconnect behavior for the general-purpose mode.
-    try:
-        db.set_worker_auto_resume(user["id"], account["id"], 0 if _env_true("SAAS_KNOWLEDGE_ONLY", "0") else 1)
-    except Exception:
-        pass
+    binding_lease = None
 
     def pause_worker_after_verification():
         nonlocal worker_paused
+        if binding_lease is not None:
+            _ensure_account_lease(binding_lease)
+        # Only an accepted, verified replacement can change this worker's intent.
+        db.set_worker_auto_resume(user["id"], account["id"], 0 if _env_true("SAAS_KNOWLEDGE_ONLY", "0") else 1)
         if callable(getattr(qr_logins, "connection_lease", None)):
             qr_logins.connection_lease(user["id"], body.login_id, account_key)
         _pause_account_worker_for_login_replace(user["id"], account)
@@ -5599,7 +5608,7 @@ def complete_xianyu_login(
     except XianyuLoginError as error:
         raise _qr_complete_http_error(error, user["id"], body.login_id, account_key) from None
 
-    def run_complete_sync():
+    def sync_candidate():
         lease_reader = getattr(qr_logins, "connection_lease", None)
         lease = lease_reader(user["id"], body.login_id, account_key) if callable(lease_reader) else None
         return _run_shop_sync(
@@ -5610,6 +5619,29 @@ def complete_xianyu_login(
             before_replace_persist=pause_worker_after_verification,
             connection_lease=lease,
         )
+
+    def run_complete_sync():
+        nonlocal binding_lease
+        if not _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0"):
+            return sync_candidate()
+        # Serialize binding across this owner's slots, including the final DB write.
+        default_shop = db.ensure_default_shop_account(user["id"])
+        binding_lease, owner = _acquire_account_lease("seller-binding", user, default_shop, lease_seconds=180,
+            busy_message="另一个店铺正在确认授权，请稍后重试", unavailable_message="暂时无法确认店铺归属")
+        try:
+            _, candidate = parse_cookie_header(cookie_header)
+            seller = account_ref(candidate)
+            for shop in db.list_shop_accounts(user["id"]):
+                bound = shop["account_ref"]
+                if shop["id"] == account["id"]:
+                    if bound and bound != seller:
+                        raise HTTPException(409, detail={"code": "different_seller", "message": "请使用当前店铺的闲鱼号扫码。要连接其他账号，请添加店铺。"})
+                elif bound == seller:
+                    raise HTTPException(409, detail={"code": "seller_already_bound", "message": "此闲鱼号已绑定其他店铺，请切换到对应店铺。"})
+            _ensure_account_lease(binding_lease)
+            return sync_candidate()
+        finally:
+            _release_account_lease(binding_lease, owner)
 
     try:
         try:

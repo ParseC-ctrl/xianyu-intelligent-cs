@@ -33,6 +33,14 @@ class XianyuApiError(RuntimeError):
         super().__init__(code)
 
 
+class _SigningTokenExpired(XianyuApiError):
+    """Only the request signature was rejected. The seller login may still be valid."""
+
+    def __init__(self, rotated):
+        super().__init__("token_unavailable")
+        self.rotated = rotated
+
+
 class XianyuAuthenticationError(XianyuApiError):
     """A request restriction or session failure requiring protected recovery."""
 
@@ -154,7 +162,7 @@ class XianyuApis:
         )
 
     @staticmethod
-    def _response_error_code(payload, status_code=None):
+    def _response_error_code(payload, status_code=None, *, renewal=False):
         """Classify error metadata, never product data or arbitrary code substrings."""
         if not isinstance(payload, dict):
             return "response_invalid"
@@ -200,10 +208,14 @@ class XianyuApis:
         )):
             return "risk_control"
         if any(signal in text for signal in (
-            "SESSION_EXPIRED", "SESSION INVALID", "TOKEN_EX", "TOKEN_EMPTY", "ILLEGAL_ACCESS",
+            "SESSION_EXPIRED", "SESSION INVALID",
             "LOGIN_EXPIRED", "NOT_LOGIN", "AUTH_EXPIRED", "AUTH_INVALID",
         )):
             return "session_expired"
+        if not renewal and any(signal in text for signal in ("TOKEN_EX", "TOKEN_EMPTY", "ILLEGAL_ACCESS")):
+            return "session_expired"
+        if renewal and "ILLEGAL_ACCESS" in text:
+            return "risk_control"
         if any(signal in text for signal in (
             "FAIL_SYS_BUSY", "SYSTEM_BUSY", "SERVER_BUSY", "TOO_MANY_REQUEST", "RATE_LIMIT",
             "FREQUENCY_LIMIT", "TRAFFIC_LIMIT", "被挤爆",
@@ -598,7 +610,7 @@ class XianyuApis:
                 data=data,
             )
         error_code = self._response_error_code(
-            res_json, getattr(response, "status_code", None)
+            res_json, getattr(response, "status_code", None), renewal=True
         )
         content = res_json.get('content')
         if isinstance(content, dict) and content.get('success') is True and error_code == "token_unavailable":
@@ -609,8 +621,9 @@ class XianyuApis:
             raise XianyuAuthenticationError(error_code)
         if error_code in {"platform_busy", "account_restricted"}:
             raise XianyuApiError(error_code)
-        logger.warning("Login恢复未确认有效")
-        return False
+        if isinstance(content, dict) and content.get("success") is False and error_code == "token_unavailable":
+            return False
+        raise XianyuApiError("response_invalid")
 
     def _single_token_request(self, device_id, data_val):
         params = {
@@ -629,15 +642,10 @@ class XianyuApis:
             'spm_pre': 'a21ybx.item.want.1.14ad3da6ALVq3n',
             'log_id': '14ad3da6ALVq3n',
         }
-        with self._session_lock:
-            token = self._cookie_value('_m_h5_tk').split('_')[0]
-            params['sign'] = generate_sign(params['t'], token, data_val)
-            response, payload = self._post_json(
-                self.url,
-                headers=browser_headers(content_type="application/x-www-form-urlencoded"),
-                params=params,
-                data={'data': data_val},
-            )
+        response, payload, rotated = self._post_signed(
+            self.url, params, {"data": data_val},
+            headers=browser_headers(content_type="application/x-www-form-urlencoded"),
+        )
         if self._is_success_response(payload):
             data = payload.get("data")
             if not isinstance(data, dict) or not isinstance(data.get("accessToken"), str) or not data.get("accessToken"):
@@ -645,14 +653,16 @@ class XianyuApis:
             self.clear_duplicate_cookies()
             return payload
         error_code = self._response_error_code(
-            payload, getattr(response, "status_code", None)
+            payload, getattr(response, "status_code", None), renewal=True
         )
+        if error_code == "token_unavailable" and self._is_token_rotation(payload):
+            raise _SigningTokenExpired(rotated)
         if error_code in XianyuAuthenticationError.ALLOWED_CODES:
             raise XianyuAuthenticationError(error_code)
         raise XianyuApiError(error_code)
 
     def get_token(self, device_id, retry_count=0):
-        """每个调度轮次一次 Token 请求；仅 Session 恢复后允许再请求一次。"""
+        """一次续期最多重试一次，使用已轮换的签名或已确认恢复的会话。"""
         self._validate_device_id(device_id)
         if isinstance(retry_count, bool) or not isinstance(retry_count, int) or retry_count < 0:
             raise ValueError("retry_count is invalid")
@@ -667,6 +677,11 @@ class XianyuApis:
             separators=(",", ":"),
         )
         try:
+            result = self._single_token_request(device_id, data_val)
+        except _SigningTokenExpired as exc:
+            # One replay only. Unknown recovery evidence stays on the existing backoff.
+            if not exc.rotated and not self.hasLogin(device_id=device_id):
+                raise XianyuApiError("token_unavailable") from None
             result = self._single_token_request(device_id, data_val)
         except XianyuAuthenticationError as exc:
             if exc.code != "session_expired":

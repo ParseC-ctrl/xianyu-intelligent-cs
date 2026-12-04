@@ -54,6 +54,24 @@ def main():
         assert client.put("/api/bot/materials/size-chart", content=b"invalid", headers={**headers, "Content-Type": "image/png"}).status_code == 400
         assert client.get("/api/bot/materials/size-chart").json()["configured"] is True
         assert client.delete("/api/bot/materials/size-chart", headers=headers).json()["configured"] is False
+        other = client.post("/api/bot/accounts", json={"key": "second", "name": "另一个测试店"}, headers=headers)
+        assert other.status_code == 200, other.text
+        other_headers = {**headers, "X-Shop-Account": "second"}
+        assert client.get("/api/bot/status", headers=other_headers).json()["desired_running"] is False
+        accounts = client.get("/api/bot/accounts").json()["accounts"]
+        assert {a["key"] for a in accounts} == {"default", "second"}
+        # A successful scan in the wrong slot must not pause or overwrite either shop.
+        first = app.db.ensure_default_shop_account(1)
+        candidate = "unb=12121; _m_h5_tk=test_1"
+        app.db.update_shop_account(1, account_id=first["id"], account_ref=app.account_ref({"unb": "12121"}))
+        with patch.object(app.qr_logins, "begin_consume", return_value=candidate), \
+             patch.object(app.qr_logins, "finish_consume"), patch.object(app, "_run_shop_sync") as sync, \
+             patch.object(app, "_pause_account_worker_for_login_replace") as pause:
+            blocked = client.post("/api/bot/login/complete", json={"login_id": "a" * 32}, headers=other_headers)
+            assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "seller_already_bound", blocked.json()
+            sync.assert_not_called()
+            pause.assert_not_called()
+        app.db.update_shop_account(1, account_id=first["id"], account_ref="")
         status = client.get("/api/bot/materials/status").json()
         assert client.get("/api/auth/capabilities").json()["customer_service_only"] is True
         assert client.get("/api/bot/catalog").status_code == 200
@@ -158,9 +176,14 @@ def main():
         assert app._shop_sync_payload({"catalog_sync": {"stopped_reason": "risk_control"}})["connected"] is False
         app.db.set_worker_desired(1, True, mode="rules_ai", account_id=account_for_schedule["id"])
         app.db.set_worker_auto_resume(1, account_for_schedule["id"], 1)
+        second_id = other.json()["account"]["id"]
+        app.db.set_worker_desired(1, True, mode="rules_ai", account_id=second_id)
         with patch.object(app, "_stop_account_worker_locked", return_value=(True, "stopped")) as stop:
             app._catalog_runtime_protection_once()
             stop.assert_called_once()
+            assert stop.call_args.args[1]["id"] == account_for_schedule["id"]
+        assert client.get("/api/bot/status", headers=other_headers).json()["desired_running"] is True
+        app.db.set_worker_desired(1, False, account_id=second_id)
         protected = app.db.get_worker_runtime(1, account_for_schedule["id"])
         assert protected["desired_state"] == "stopped" and protected["auto_resume"] == 0
         app.db.update_shop_account(1, account_id=account_for_schedule["id"], status="ready", last_error_code="")

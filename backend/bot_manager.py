@@ -745,6 +745,7 @@ def auth_status(
         "next_retry_at": 0.0,
         "failure_count": 0,
         "last_renewed_at": 0.0,
+        "history": [],
         "session": {"state": "UNKNOWN", "updated_at": 0.0},
         "mtop_token": {"state": "ABSENT", "updated_at": 0.0},
         "websocket": {"state": "DISCONNECTED", "updated_at": 0.0},
@@ -796,8 +797,19 @@ def auth_status(
     session = _safe_auth_layer(payload.get("session"), "UNKNOWN")
     if code in {"risk_control", "verification_required"}:
         session["state"] = "SECURITY_CHECK" if code == "verification_required" else "UNKNOWN"
+    events = payload.get("history")
+    history = []
+    if isinstance(events, list):
+        for entry in events[-8:]:
+            if not isinstance(entry, dict) or entry.get("event") not in ("renewed", "renewal_failed", "disconnected", "auth_required"):
+                continue
+            code_value = entry.get("code")
+            at = entry.get("at")
+            if isinstance(code_value, str) and code_value in AUTH_STATUS_CODES and type(at) in (float, int) and 0 < at <= 10_000_000_000:
+                history.append({"event": entry["event"], "code": code_value, "at": at})
     return {
         "version": version,
+        "history": history,
         "phase": phase,
         "code": code,
         "failure_class": failure_class,
@@ -829,6 +841,7 @@ def clear_auth_status(
                 "needs_human": False,
                 "reauthorization_required": False,
                 "updated_at": time.time(),
+                "history": auth_status(user_id, account_key)["history"],
                 "next_retry_at": 0.0,
                 "failure_count": 0,
                 "session": {"state": "VALID", "updated_at": time.time()},

@@ -573,6 +573,33 @@ class XianyuApiResilienceTests(unittest.TestCase):
         self.assertEqual(len(login_calls), 1)
         self.assertEqual(sleeps, [])
 
+    def test_signing_expiry_and_inconclusive_recovery_remain_retryable(self):
+        for recovery, code in (({}, "response_invalid"), ({"content": {"success": False}}, "token_unavailable"),
+                               ({"content": {"success": True}}, "token_unavailable")):
+            with self.subTest(recovery=recovery):
+                api, session, _ = self.make_api()
+                expired = {"ret": ["FAIL_SYS_TOKEN_EXOIRED::signature expired"]}
+                session.post.side_effect = [json_response(expired), json_response(recovery), json_response(expired)]
+                with self.assertRaises(XianyuApiError) as raised:
+                    api.get_token("device")
+                self.assertNotIsInstance(raised.exception, XianyuAuthenticationError)
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(session.post.call_count, 3 if recovery.get("content", {}).get("success") else 2)
+
+    def test_token_renewal_reuses_rotated_signature_without_login_probe(self):
+        api, session, _ = self.make_api()
+        api.update_cookies({"_m_h5_tk": "old_1"})
+        def platform(url, **kwargs):
+            self.assertEqual(url, api.url)
+            if session.post.call_count == 1:
+                set_platform_cookies(session.cookies, url, "_m_h5_tk=new_2; Domain=.goofish.com; Path=/")
+                return json_response({"ret": ["FAIL_SYS_TOKEN_EXPIRED::expired"]})
+            self.assertEqual(kwargs["params"]["sign"], generate_sign(kwargs["params"]["t"], "new", kwargs["data"]["data"]))
+            return json_response({"ret": ["SUCCESS"], "data": {"accessToken": "fixture"}})
+        session.post.side_effect = platform
+        self.assertEqual(api.get_token("device")["data"]["accessToken"], "fixture")
+        self.assertEqual(session.post.call_count, 2)
+
     def test_session_recovery_failure_raises_safe_code_after_one_login_call(self):
         api, session, sleeps = self.make_api(
             token_max_attempts=3,

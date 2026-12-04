@@ -48,6 +48,9 @@ jobs:
           npm run test:ai
           npm run test:knowledge
           npm run test:auto-worker
+          npm run test:isolation
+          backend/.venv/bin/python tests/resources-contract.py
+          (cd worker && .venv/bin/python -m unittest discover -s tests -p test_auth_state.py && .venv/bin/python -m unittest discover -s tests -p test_agent_resilience.py)
           npm run test:deploy
           npm run test:docker-install
 

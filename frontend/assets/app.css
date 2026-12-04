@@ -148,7 +148,7 @@
 
 @font-face {
   font-family: "Whale UI";
-  src: url("/xianyu-intelligent-cs/assets/ui-sans-generated.woff2?v=20261026-02") format("woff2");
+  src: url("/xianyu-intelligent-cs/assets/ui-sans-generated.woff2?v=20261204-01") format("woff2");
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
@@ -4160,7 +4160,7 @@ select { min-height: 34px; padding: 6px 8px; }
 
 /* Dedicated customer profile keeps the established card/type/color system. */
 .customer-service-only [data-customer-hidden] { display: none !important; }
-.customer-service-only .shops-layout { grid-template-columns: minmax(0, 920px); }
+
 .customer-service-only .shops-side { width: 100%; }
 .material-faq-entry { min-width: 0; margin: 0 0 20px; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-md); }
 .material-faq-entry legend { padding: 0 6px; font-weight: 600; }

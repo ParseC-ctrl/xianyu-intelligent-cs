@@ -9,6 +9,8 @@ import uuid
 
 
 STATE_VERSION = 2
+HISTORY_LIMIT = 8
+HISTORY_EVENTS = {"renewed", "renewal_failed", "disconnected", "auth_required"}
 PHASES = frozenset({
     "UNCONFIGURED",
     "SESSION_VALID",
@@ -68,6 +70,7 @@ def default_auth_state(now=None):
         "next_retry_at": 0.0,
         "failure_count": 0,
         "last_renewed_at": 0.0,
+        "history": [],
     }
 
 
@@ -153,6 +156,14 @@ def normalize_auth_state(payload):
     state["failure_count"] = max(0, min(count, 1_000_000))
     state["next_retry_at"] = _timestamp(raw_next_retry_at)
     state["last_renewed_at"] = _timestamp(payload.get("last_renewed_at", 0))
+    history = payload.get("history")
+    if isinstance(history, list):
+        state["history"] = [
+            {"at": _timestamp(event["at"]), "event": event["event"], "code": event["code"]}
+            for event in history[-HISTORY_LIMIT:]
+            if isinstance(event, dict) and type(event.get("event")) is str and event["event"] in HISTORY_EVENTS
+            and type(event.get("code")) is str and event["code"] in FAILURE_CODES and _timestamp(event.get("at")) > 0
+        ]
     needs_human = (
         payload.get("needs_human") is True or payload.get("reauthorization_required") is True
         or phase == "NEEDS_HUMAN" or code in PROTECTED_REQUEST_CODES
@@ -243,6 +254,7 @@ class AuthStateStore:
         next_retry_at=None,
         last_renewed_at=None,
         needs_human=None,
+        event=None,
         now=None,
     ):
         state = copy.deepcopy(self.read())
@@ -280,4 +292,8 @@ class AuthStateStore:
             state["needs_human"] = True
         state["reauthorization_required"] = state["needs_human"]
         state["updated_at"] = current
+        if event is not None:
+            if event not in HISTORY_EVENTS:
+                raise ValueError("invalid auth event")
+            state["history"] = (state["history"] + [{"at": current, "event": event, "code": state["code"]}])[-HISTORY_LIMIT:]
         return self.write(state)

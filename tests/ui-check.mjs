@@ -5704,6 +5704,48 @@ async function checkImageUpload(browser, baseUrl) {
   }
 }
 
+async function checkCustomerAccounts(browser, baseUrl) {
+  const saved = { ...fixtures };
+  fixtures.authCapabilities = { ...saved.authCapabilities, customer_service_only: true };
+  fixtures.shopAccounts = [{ ...saved.shopAccounts[0], running: true }];
+  fixtures.accountData = {};
+  fixtures.bot = { ...saved.bot, running: true, auth_history: [{ event: "renewal_failed", code: "response_invalid", at: 123 }] };
+  fixtures.apiRequests = [];
+  const { page, evidence } = await desktopContractPage(browser, baseUrl);
+  try {
+    await desktopLogin(page, fixtures.me.username);
+    await openView(page, "shops");
+    await page.locator("#shopAuthHistory").waitFor({ state: "attached" });
+    assert.match(await page.locator("#shopAuthHistory").textContent(), /暂未确认登录状态/);
+    await page.fill("#shopAccountPanelNameInput", "模拟二店");
+    const qrStarted = page.waitForResponse((r) => r.url().endsWith("/api/bot/login/start"));
+    await page.locator("#addShopAccountPanelForm button[type=submit]").click();
+    const qr = await qrStarted;
+    const second = fixtures.shopAccounts.at(-1).key;
+    assert.notEqual(second, "default");
+    fixtures.accountData[second].bot = { ...saved.bot, running: false, auth_history: [] };
+    assert.equal(qr.request().headers()["x-shop-account"], second);
+    await page.click("#closeXianyuLogin");
+    await openView(page, "chat");
+    await page.waitForFunction(() => document.querySelector("#accountTabs .is-active")?.textContent.includes("模拟二店"));
+    assert.ok(fixtures.apiRequests.some((r) => r.path === "/api/bot/conversations" && r.accountKey === second));
+    await page.reload();
+    await page.waitForSelector("#workspace:not([hidden])");
+    assert.equal(await page.locator("#accountTabs .is-active").getAttribute("data-account-switch"), second);
+    await page.locator('#accountTabs [data-account-switch="default"]').click();
+    await page.waitForFunction(() => document.querySelector("#accountTabs .is-active")?.dataset.accountSwitch === "default");
+    await openView(page, "shops");
+    await page.locator('[data-account-key="default"]').getByText("客服运行中", { exact: true }).waitFor();
+    assert.equal(fixtures.apiRequests.filter((r) => ["/api/bot/start", "/api/bot/stop", "/api/bot/messages/reply", "/api/bot/shop/sync"].includes(r.path)).length, 0);
+    assert.deepEqual(evidence.pageErrors, []);
+    assert.deepEqual(evidence.externalRequests, []);
+    console.log("Customer account UI: scoped QR, shop switching, persisted selection, independent status and local history passed.");
+  } finally {
+    await page.close();
+    Object.assign(fixtures, saved);
+  }
+}
+
 async function checkMaterials(browser, baseUrl) {
   const saved = { ...fixtures };
   // Login and account refresh also record card/product/resource reads. Isolate
@@ -5917,6 +5959,10 @@ async function run() {
     }
     if (imageUploadScope) {
       await checkImageUpload(browser, `http://127.0.0.1:${port}/xianyu-intelligent-cs/`);
+      return;
+    }
+    if (process.env.SAAS_UI_SCOPE === "customer-accounts") {
+      await checkCustomerAccounts(browser, `http://127.0.0.1:${port}/xianyu-intelligent-cs/`);
       return;
     }
     if (materialsScope) {
