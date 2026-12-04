@@ -27,10 +27,13 @@ exit 17'
     $Info.RedirectStandardInput = $true
     $Info.RedirectStandardOutput = $true
     $Child = [Diagnostics.Process]::Start($Info)
+    $SawExitCode = $false
     do {
         $Line = $Child.StandardOutput.ReadLineAsync()
-        if (-not $Line.Wait(10000) -or $null -eq $Line.Result) { throw 'CMD did not report the PowerShell exit code.' }
-    } until ($Line.Result -eq 'Exit code: 17')
+        if (-not $Line.Wait(10000) -or $null -eq $Line.Result) { throw 'CMD did not reach its final prompt.' }
+        if ($Line.Result -eq 'Exit code: 17') { $SawExitCode = $true }
+    } until ($Line.Result -eq 'Press Enter to close this window...')
+    if (-not $SawExitCode) { throw 'CMD did not report the child exit code.' }
     if ($Child.WaitForExit(250)) { throw 'CMD closed before the user pressed Enter.' }
     $Child.StandardInput.WriteLine()
     $Child.StandardInput.Flush()
