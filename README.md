@@ -29,7 +29,7 @@ Excel 和真实店铺 FAQ 由使用者自行保存在本地 `deployment-assets/`
 
 迁移已有数据前请先阅读 Windows 文档的“已有数据迁移”，保留原卷、主密钥和管理员凭据。
 
-Windows Docker Desktop 使用 `Start-DockerDesktop.ps1`：无参数显示启动／更新／停止菜单，也可用 `-Start` 启动、`-Update` 更新并重建、`-Stop` 停止项目，详见 Windows 部署文档。
+Windows 用户双击 `Start-DockerDesktop.cmd` 打开菜单，选择启动、更新或停止。PowerShell 用户可运行 `Start-DockerDesktop.ps1`，也可用 `-Start` 启动、`-Update` 更新并重建、`-Stop` 停止项目，详见 Windows 部署文档。
 
 ## 日常开发与更新
 

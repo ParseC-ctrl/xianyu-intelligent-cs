@@ -65,7 +65,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps1 -Stop
 ```
 
-在资源管理器右键 `Start-DockerDesktop.ps1` 选择“使用 PowerShell 运行”，或不带参数运行，选择 1 启动、2 更新并启动、3 停止项目。停止操作不会删除容器数据或关闭 Docker Desktop；重新启动后需手动开启客服。脚本会等待 Docker Desktop 引擎就绪；如尚未运行，请先打开 Docker Desktop。更新要求 Git 的 `main` 分支、受信任的 origin、没有已跟踪文件的未提交修改，并只允许 fast-forward；出错时保留现有配置和数据，不强制覆盖。工作台浏览器自动打开，可加 `-NoBrowser`；自动化调用加 `-NoPause`。首次更新时，若尚无同步配置且项目内存在 `deployment-assets/customer-faq-updates.json`，自动配置并同步到 `default` 账户。若资料在其他位置或店铺不是 `default`，使用 `-FaqSource` 和 `-AccountKey` 指定；以后自动沿用已保存的配置。
+双击 `Start-DockerDesktop.cmd` 打开菜单，选择 1 启动、2 更新并启动、3 停止项目。启动器在 PowerShell 退出后显示结果，按回车关闭。停止操作不会删除容器数据或关闭 Docker Desktop；重新启动后需手动开启客服。脚本会等待 Docker Desktop 引擎就绪；如尚未运行，请先打开 Docker Desktop。更新要求 Git 的 `main` 分支、受信任的 origin、没有已跟踪文件的未提交修改，并只允许 fast-forward；出错时保留现有配置和数据，不强制覆盖。工作台浏览器自动打开，可加 `-NoBrowser`；自动化调用加 `-NoPause`。首次更新时，若尚无同步配置且项目内存在 `deployment-assets/customer-faq-updates.json`，自动配置并同步到 `default` 账户。若资料在其他位置或店铺不是 `default`，使用 `-FaqSource` 和 `-AccountKey` 指定；以后自动沿用已保存的配置。
 
 如需仅重建本地当前代码（不拉取）：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps1 -Build`。查看状态：
 
@@ -74,6 +74,12 @@ docker --context desktop-linux compose --env-file config/customer.env -f compose
 ```
 
 不要执行 `docker compose down -v`、删除数据卷、覆盖主密钥或重置已有管理员。
+
+## 更新时 Git 报对象损坏
+
+如果更新显示 `inflate: data stream error`、`unable to unpack` 或 `unable to read`，在**原 Windows 部署目录**双击 `Start-DockerDesktop.cmd`，选择 **4**。该操作把官方 main 分支克隆到 `%LOCALAPPDATA%\XianyuCS\project` 并检查 Git 对象，复制原有的 `config/customer.env`、已保存的 Windows 管理员凭据、FAQ 同步配置和 `deployment-assets`。原目录保留本地改动及历史文件，已存在的恢复目录会提示人工核对。
+
+打开新目录后，双击其中的 `Start-DockerDesktop.cmd`，选择 **2**，在同一 Docker Desktop 引擎上重建并复用原数据卷。以后在该目录更新。已配置的 FAQ 会继续使用保存的路径，请保留对应的私有文件。
 
 ## 已有数据迁移
 

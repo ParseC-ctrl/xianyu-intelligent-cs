@@ -49,7 +49,10 @@ case "$*" in
   "rev-parse --show-toplevel") pwd ;;
   "symbolic-ref --quiet --short HEAD") echo main ;;
   "remote get-url origin") echo https://github.com/ParseC-ctrl/xianyu-intelligent-cs.git ;;
-  "diff --quiet"|"diff --cached --quiet"|"fetch "*|"merge-base "*|"merge "*) exit 0 ;;
+  "diff --quiet") exit "${MOCK_DIFF_EXIT:-0}" ;;
+  "diff --cached --quiet") exit "${MOCK_STAGED_EXIT:-0}" ;;
+  "clone "*|"-C "*) exec git "$@" ;;
+  "fetch "*|"merge-base "*|"merge "*) exit 0 ;;
   *) exit 5 ;;
 esac
 ''')
@@ -61,10 +64,10 @@ esac
                MOCK_SYNC_LOG=str(root/'sync.log'),
                SAAS_CUSTOMER_WEB_PORT=str(server.server_port),
                ProgramFiles=str(root), LOCALAPPDATA=str(root))
-    def run(*args):
+    def run(*args, input_text=None):
         return subprocess.run([PWSH,'-NoProfile','-File',str(project/'Start-DockerDesktop.ps1'),
                                '-NoBrowser','-NoPause',*args], cwd=project, env=env,
-                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+                              input=input_text, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
     def calls():
         return (root/'docker.log').read_text() if (root/'docker.log').exists() else ''
     try:
@@ -97,6 +100,43 @@ esac
         assert calls().count(' up -d --build') == 3, calls()
         assert (root/'sync.log').read_text().count('--configure') == 1
         assert '--validate' in (root/'sync.log').read_text()
+        # Git uses 1 for a difference and a fatal code for unreadable objects.
+        before_up = calls().count(' up ')
+        for key, code, expected in [('MOCK_DIFF_EXIT', '1', 'Tracked files have local changes'),
+                                    ('MOCK_STAGED_EXIT', '1', 'Staged changes exist'),
+                                    ('MOCK_DIFF_EXIT', '128', 'Git 无法读取当前仓库'),
+                                    ('MOCK_STAGED_EXIT', '128', 'Git 无法读取当前仓库')]:
+            env[key] = code
+            failed = run('-Update')
+            assert failed.returncode and expected in failed.stdout, failed.stdout
+            del env[key]
+        assert calls().count(' up ') == before_up
+
+        # Recovery reads the trusted origin into a new repo; use a local origin on this fixture.
+        upstream = root / 'upstream'
+        subprocess.run(['git','init','--quiet','-b','main',str(upstream)], check=True)
+        (upstream / 'config').mkdir()
+        (upstream / 'config/blank.example').touch()
+        for name in ('Start-DockerDesktop.ps1','Start-DockerDesktop.cmd'):
+            shutil.copy(ROOT / name, upstream / name)
+        subprocess.run(['git','-C',str(upstream),'add','.'], check=True)
+        subprocess.run(['git','-C',str(upstream),'-c','user.name=fixture','-c','user.email=fixture@example.invalid',
+                        'commit','--quiet','-m','fixture'], check=True)
+        env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='url.' + upstream.as_uri() + '.insteadOf',
+                   GIT_CONFIG_VALUE_0='https://github.com/ParseC-ctrl/xianyu-intelligent-cs.git')
+        saved_calls = calls()
+        source_only = project / 'local-edit.txt'
+        source_only.write_text('local change')
+        recovered = run('-Menu', input_text='4\n')
+        assert recovered.returncode == 0, recovered.stdout
+        target = root / 'XianyuCS/project'
+        for name in ('config/customer.env','.local/windows-admin.json','.local/faq-sync.json',
+                     'deployment-assets/customer-faq-updates.json'):
+            assert (target / name).read_bytes() == (project / name).read_bytes()
+        assert source_only.is_file() and not (target / source_only.name).exists() and calls() == saved_calls
+        existing = run('-Recover')
+        assert existing.returncode and '恢复目录已存在' in existing.stdout, existing.stdout
+        assert calls() == saved_calls
         conflict = run('-Start','-Update')
         assert conflict.returncode != 0 and 'Choose either -Start or -Update' in conflict.stdout, conflict.stdout
         calls_before = calls()
@@ -114,6 +154,6 @@ esac
         assert calls().count(' stop') == 2 and (root/'sync.log').read_text() == sync_before
         invalid = run('-Stop','-Update')
         assert invalid.returncode != 0 and '-Stop cannot be combined' in invalid.stdout, invalid.stdout
-        print('Docker Desktop launcher: setup, start, update, stop, FAQ and volume safeguards passed (mocked Docker/Git).')
+        print('Docker Desktop launcher: setup, start, update, stop, FAQ and volume safeguards and recovery into a clean clone passed.')
     finally:
         server.shutdown(); server.server_close()
