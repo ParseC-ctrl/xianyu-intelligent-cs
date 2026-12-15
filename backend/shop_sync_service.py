@@ -276,6 +276,16 @@ def _run_shop_sync_owned(
             lease_seconds=SYNC_MAX_SECONDS + 120,
             cooldown_seconds=0,
         )
+        if replace_cookie and egress_result == "cooldown":
+            # The last QR call can finish inside its own request interval.
+            # Wait once for that local interval, without issuing another HTTP call.
+            row = db.get_control_lease(egress_lease_key)
+            remaining = float(row["cooldown_until"] or 0) - time.time() if row else 0
+            if 0 <= remaining <= REQUEST_INTERVAL:
+                time.sleep(remaining)
+                ensure_account_current()
+                egress_result = db.acquire_control_lease(
+                    egress_lease_key, sync_lease_owner, lease_seconds=SYNC_MAX_SECONDS + 120, cooldown_seconds=0)
         if egress_result != "acquired":
             raise control_lease_error(db, egress_lease_key, egress_result)
 
@@ -382,9 +392,14 @@ def _run_shop_sync_owned(
             if heartbeat_lost.is_set():
                 raise ShopSyncPersistenceError("商品同步租约已失效，本次结果已丢弃")
             ensure_job()
+        elif replace_cookie and "verify_only" in inspect.signature(sync_func).parameters:
+            snapshot = sync_func(normalized, verify_only=True, previous_snapshot=previous_snapshot)
+            # The API and consumer are separate processes. Fence both with
+            # the same durable cooldown after successful identity validation.
+            if os.environ.get("SAAS_TESTING") != "1":
+                db.arm_control_lease_cooldown(sync_lease_key, SYNC_COOLDOWN_SECONDS)
         else:
-            # Keep the historical injected one-argument callable contract for
-            # login and ordinary refresh. These paths never fetch details.
+            # Ordinary refresh and legacy one-argument adapters.
             snapshot = sync_func(normalized)
             from catalog_sync import merge_cached_details
             snapshot["products"] = merge_cached_details(
@@ -441,8 +456,12 @@ def _run_shop_sync_owned(
         if progress is not None:
             report_progress(progress, "saving", total=1,
                             remaining_after_batch=int((snapshot.get("catalog_sync") or {}).get("remaining_pending", 0)))
-        save_snapshot(user_id, snapshot, account_key)
-        stopped_reason = str((snapshot.get("catalog_sync") or {}).get("stopped_reason") or "")
+        persisted_snapshot = dict(snapshot)
+        persisted_snapshot.pop("verification_requests", None)
+        persisted_snapshot.pop("verified_at", None)
+        save_snapshot(user_id, persisted_snapshot, account_key)
+        # A retained receipt describes an earlier catalogue job, not this login.
+        stopped_reason = "" if replace_cookie else str((snapshot.get("catalog_sync") or {}).get("stopped_reason") or "")
         if stopped_reason == "paused":
             # Pausing is only a local scheduling decision. It must not
             # promote an unverified connection or clear an earlier risk state.
@@ -457,7 +476,7 @@ def _run_shop_sync_owned(
             save_sync_state(
                 user_id,
                 persisted_code,
-                checked_at=str(snapshot.get("synced_at") or ""),
+                checked_at=str(snapshot.get("verified_at") or snapshot.get("synced_at") or ""),
                 account_ref_value=str(snapshot.get("account_ref") or ""),
                 account_key=account_key,
             )
@@ -499,4 +518,8 @@ def _run_shop_sync_owned(
             except OSError:
                 pass
         raise ShopSyncPersistenceError() from error
+    if replace_cookie and snapshot.get("verification_requests"):
+        # Exclude the old job outcome from the login response only.
+        snapshot = dict(snapshot)
+        snapshot.pop("catalog_sync", None)
     return snapshot

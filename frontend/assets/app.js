@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-intelligent-cs";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261204-01";
+  const ASSET_VERSION = "20261214-01";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -1608,9 +1608,10 @@
 
   function customerCatalogProgressText(progress, { jobId = "", jobStatus = "", finished = false, error = "", now = Date.now() } = {}) {
     if (!progress || String(progress.job_id) !== String(jobId || progress.job_id)) return {
-      stage: jobStatus === "queued" ? "等待同步" : "正在统计商品列表",
-      counts: error ? "进度暂时无法读取，已有任务会继续，稍后自动重试。" : "正在等待商品数量，尚不能确定进度。",
-      eta: "本阶段预计剩余：估算中", batch: "每批最多处理 20 件详情，不会自动继续下一批。", ratio: null, updated: "",
+      stage: jobStatus === "retry" ? "正在等待冷却结束" : jobStatus === "queued" ? "等待同步" : "正在统计商品列表",
+      counts: error ? "进度暂时无法读取，已有任务会继续，稍后自动重试。" : jobStatus === "retry"
+        ? "已保留同步任务，等待期间无需重复点击。" : "正在等待商品数量，尚不能确定进度。",
+      eta: "本阶段预计剩余：估算中", batch: "增量每批最多 5 件，全量每批最多 20 件，需手动续批。", ratio: null, updated: "",
     };
     const count = (key) => Number.isInteger(progress[key]) && progress[key] >= 0 ? progress[key] : 0;
     const phases = { listing: "正在统计商品列表", details: "正在读取商品详情", images: "正在核对商品图片", saving: "正在保存商品资料" };
@@ -1635,7 +1636,7 @@
     const ratio = unknownTotal ? null : Math.max(0, Math.min(finished ? 100 : 99, count("completed") / progress.total * 100));
     const remaining = Number.isInteger(progress.remaining_after_batch) && progress.remaining_after_batch >= 0 ? progress.remaining_after_batch : null;
     const later = remaining === null ? "后续待补数量仍在统计。" : "本批之外仍待补 " + remaining + " 件详情" + (remaining > 0 ? "，需手动继续下一批。" : "。");
-    const batch = progress.phase === "listing" ? "正在统计本批和后续数量，每批最多读取 20 件详情。"
+    const batch = progress.phase === "listing" ? "正在统计待补详情数量。"
       : progress.phase === "saving" ? "保存当前批次的资料，不代表所有商品详情都成功。" + later
       : "本阶段本批已处理 " + count("batch_completed") + " / " + count("batch_total") + " 件；" + later;
     return { stage, counts, eta, ratio, batch,
@@ -1651,6 +1652,8 @@
     if (!visible) return;
     const copy = customerCatalogProgressText(catalog.progress, { jobId: catalog.jobId, jobStatus: catalog.progressJobStatus,
       finished: catalog.progressFinished, error: catalog.progressError });
+    text("#customerCatalogProgressRequests", catalog.jobId || catalog.progress?.status === "failed"
+      ? catalogRequestText(catalog.progress?.requests, "本次任务") : "");
     text("#customerCatalogProgressStage", copy.stage); text("#customerCatalogProgressCounts", copy.counts);
     text("#customerCatalogProgressEta", copy.eta); text("#customerCatalogProgressBatch", copy.batch); text("#customerCatalogProgressUpdated", copy.updated);
     text("#customerCatalogAccountProgress", [copy.stage, copy.counts, copy.eta, copy.batch].join(" · "));
@@ -1728,14 +1731,24 @@
     return error?.message || "同步进度暂时无法确认。";
   }
 
+  function catalogRequestText(requests, label) {
+    if (!requests || !["profile", "listing", "detail", "total"].every((k) => Number.isInteger(requests[k]) && requests[k] >= 0)) return "";
+    return label + "共请求闲鱼 " + requests.total + " 次 · 账号验证 " + requests.profile + " 次 · 商品列表 " + requests.listing + " 次 · 商品详情 " + requests.detail + " 次";
+  }
+
   function customerCatalogSyncSummary(catalog) {
     const summary = catalog.syncSummary;
     if (!summary || !["ready", "partial"].includes(summary.status)) return "同步任务已结束，请查看每件商品的详情状态。";
-    const count = (key) => Number.isInteger(summary[key]) && summary[key] >= 0 ? summary[key] : 0;
-    const remaining = Number.isInteger(summary.remaining_pending) && summary.remaining_pending >= 0 ? summary.remaining_pending : null;
-    return (summary.status === "partial" ? "本批同步部分完成" : "本批同步已完成") + "：本批计划 " + count("requested") + " 件，同步前待补 " + count("eligible") + " 件；已有详情跳过 " + count("skipped_ready") + " 件，失败待单件刷新 " + count("skipped_failed") + " 件。" +
-      (remaining === null ? "待补数量尚未确认。" : "仍待补 " + remaining + " 件。" + (remaining > 0 ? (catalog.paused === true ? "同步已暂停，需手动继续。" : "请点击继续下一批，不会自动续批。") : "")) +
-      (catalog.truncated ? "商品列表未完整覆盖全部商品。" : "");
+    const remaining = Number(summary.remaining_pending || 0);
+    const label = { incremental: "增量同步", full: "全量同步", single: "单件刷新", continue: "继续同步" }[summary.mode] || "商品同步";
+    const stop = { risk_control: "平台限制了本次请求", verification_required: "平台要求验证", platform_busy: "平台繁忙",
+      cookie_expired: "登录已失效", account_restricted: "账号受限", paused: "已暂停" }[summary.stopped_reason];
+    const parts = [label + (stop ? "已停止，" + stop : summary.status === "partial" ? "部分完成" : "已完成")];
+    if (Number.isInteger(summary.new_count)) parts.push("新增 " + summary.new_count + " 件");
+    parts.push("已查询详情 " + (summary.attempted || 0) + " 件", "待补 " + remaining + " 件");
+    if (summary.failed) parts.push("失败 " + summary.failed + " 件，可稍后单件刷新");
+    if (remaining && !stop) parts.push("请手动继续下一批");
+    return parts.join("，") + "。";
   }
 
   function catalogSyncLabel(value) {
@@ -1841,7 +1854,7 @@
     if (pause) { pause.hidden = !busy || catalog.paused === true; pause.disabled = catalog.pauseSaving || catalog.paused !== false; setBusy(pause, catalog.pauseSaving); }
     const resume = $("#customerCatalogResume");
     if (resume) { resume.hidden = catalog.paused !== true; resume.disabled = busy || catalog.pauseSaving; }
-    text("#customerCatalogPausedStatus", catalog.paused === true ? "同步已暂停。点击继续同步只处理一批。" : "每批最多查询 20 件详情，仅同步新增或变更资料。剩余商品需手动继续下一批；失败商品请单件刷新。");
+    text("#customerCatalogPausedStatus", catalog.paused === true ? "同步已暂停。点击继续同步只处理一批。" : "增量每批最多补查 5 件详情。继续下一批只补待处理商品，不重复读取列表。");
     $("#customerCatalogRefresh").hidden = !catalog.error;
     $("#customerCatalogRefresh").disabled = Boolean(catalog.loading || catalog.jobChecking);
   }
@@ -1852,6 +1865,7 @@
     const busy = Boolean(catalog.syncing || catalog.jobId);
     renderCustomerCatalogSyncControls();
     text("#customerCatalogSnapshot", (catalog.syncedAt ? "最近保存：" + formatDate(catalog.syncedAt) : "尚未保存同步时间") + " · " + catalog.products.length + " 个本地商品" + (catalog.truncated ? " · 当前快照未包含全部商品" : ""));
+    text("#customerCatalogRequests", catalogRequestText(catalog.syncSummary?.requests, "上次保存的批次"));
     text("#customerCatalogSyncSummary", catalog.syncSummary ? customerCatalogSyncSummary(catalog) : "");
     const query = catalog.search.trim().toLocaleLowerCase();
     const products = catalog.products.filter((item) => [item.title, item.code, item.id].some((value) => String(value || "").toLocaleLowerCase().includes(query)));
@@ -1980,7 +1994,7 @@
     finally { if (accountContextMatches(context) && state.ai.catalog === catalog) { catalog.pauseSaving = false; renderCustomerCatalog(); } }
   }
 
-  async function syncCustomerCatalog({ itemIds = null, resume = false, refreshAll = false } = {}) {
+  async function syncCustomerCatalog({ itemIds = null, resume = false, refreshAll = false, nextBatch = false } = {}) {
     if (!state.customerServiceOnly || !state.me) return;
     const context = captureAccountContext();
     if (state.ai.catalog.syncing || state.ai.catalog.pauseSaving) return;
@@ -1997,10 +2011,10 @@
     if (catalog.paused === true && !resume) { formMessage("#customerCatalogMessage", "同步已暂停，请点击继续同步。"); return; }
     if (itemIds && (itemIds.length !== 1 || !catalog.products.some((product) => String(product.id) === String(itemIds[0])))) { formMessage("#customerCatalogMessage", "请先选择当前账号的商品。"); return; }
     catalog.syncing = true; catalog.progress = null; catalog.progressFinished = false; catalog.progressError = ""; catalog.progressJobStatus = "queued"; renderCustomerCatalog();
-    formMessage("#customerCatalogMessage", itemIds ? "正在刷新选中的商品详情。" : refreshAll ? "已请求重新检查全部详情，本次最多处理 20 件，剩余需手动继续下一批。" : "正在同步新增／变更资料，本批最多查询 20 件详情，不会自动继续下一批。", true);
+    formMessage("#customerCatalogMessage", itemIds ? "正在刷新选中的商品详情。" : refreshAll ? "正在核对全店商品列表，本批最多查询 20 件详情。" : nextBatch || resume ? "正在继续上次同步。" : "正在检查最新商品，本批最多查询 5 件详情。", true);
     try {
       const result = await accountScopedApi(context, resume ? "/api/bot/catalog/resume" : "/api/bot/catalog/sync", {
-        method: "POST", headers: { Prefer: "respond-async" }, body: JSON.stringify(itemIds ? { item_ids: itemIds.map(String) } : refreshAll ? { refresh_all: true } : {}),
+        method: "POST", headers: { Prefer: "respond-async" }, body: JSON.stringify(itemIds ? { item_ids: itemIds.map(String) } : refreshAll ? { refresh_all: true } : nextBatch ? { continue_batch: true } : {}),
       });
       if (!accountContextMatches(context) || state.ai.catalog !== catalog) return;
       if (resume) catalog.paused = false;
@@ -4441,6 +4455,10 @@
     const renewalErrors = { cookie_expired: "登录已失效，需要重新扫码", session_expired: "登录已失效，需要重新扫码", cookie_invalid: "登录凭证无效，需要重新扫码", cookie_incomplete: "登录凭证不完整，需要重新扫码", risk_control: "平台风控，已暂停自动尝试", verification_required: "平台要求安全验证", account_restricted: "账号受限，请在闲鱼 App 检查", network_error: "网络异常，等待退避重试", platform_busy: "平台繁忙，等待退避重试", timeout: "请求超时，等待退避重试", token_unavailable: "暂未获得消息令牌，等待重试", response_invalid: "暂未确认登录状态，等待重试" };
     const renewalCode = String(renewal.failure_code || "ok");
     text("#shopLastAuthorization", renewalTime(bot.last_authorized_at) || "暂无授权时间记录");
+    const login = bot.login_requests;
+    text("#shopLoginRequests", Number.isInteger(login?.total)
+      ? login.total + " 次（扫码及初始化 " + (login.total - login.profile) + " 次，账号验证 " + login.profile + " 次）"
+      : "暂无记录");
     text("#shopLastRenewal", renewalTime(renewal.last_success_at) || "暂无成功续期记录");
     text("#shopNextRenewalLabel", renewalCode !== "ok" && !renewal.paused ? "下次计划重试" : "下次计划续期");
     const nextRenewal = renewalTime(renewal.next_attempt_at);
@@ -11347,7 +11365,7 @@
     $("#customerSyncProducts")?.addEventListener("click", (event) => state.customerServiceOnly ? void syncCustomerCatalog() : void syncShop(event));
     $("#customerCatalogSync")?.addEventListener("click", () => void syncCustomerCatalog());
     document.addEventListener("visibilitychange", syncCustomerCatalogProgressPolling);
-    $("#customerCatalogNextBatch")?.addEventListener("click", () => void syncCustomerCatalog());
+    $("#customerCatalogNextBatch")?.addEventListener("click", () => void syncCustomerCatalog({ nextBatch: true }));
     $("#customerCatalogRefreshAll")?.addEventListener("click", () => void syncCustomerCatalog({ refreshAll: true }));
     $("#customerCatalogPause")?.addEventListener("click", () => void pauseCustomerCatalog());
     $("#customerCatalogResume")?.addEventListener("click", () => void syncCustomerCatalog({ resume: true }));

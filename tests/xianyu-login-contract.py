@@ -190,6 +190,7 @@ def main():
     assert confirmed["status"] == "confirmed"
     assert set(confirmed) == {"login_id", "status", "expires_in"}
     header = logins.begin_consume(10, login_id)
+    assert logins.request_counts(10, login_id) == {"generate": 1, "poll": 3, "confirm": 1, "session": 1}
     assert "unb=123456" in header and "_m_h5_tk=mtop-token_contract" in header
     assert "evil" not in header and "wrongpath" not in header
     expect_code("login_busy", lambda: logins.begin_consume(10, login_id))

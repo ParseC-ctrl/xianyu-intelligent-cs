@@ -657,6 +657,9 @@ def extract_product(card: dict, synced_at: str, *, description_limit: int = 240)
                 "description": _safe_text(raw_description, MAX_RESPONSE_BYTES),
                 "merchant_code": normalized_merchant, "price": price,
                 "status": status, "image_url": image_url, "modified_at": product["list_modified_at"]}
+    content = {k: v for k, v in identity.items() if k not in {"price", "modified_at"}}
+    product["list_content_fingerprint"] = hashlib.sha256(
+        json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     product["list_fingerprint"] = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True,
                                                     separators=(",", ":")).encode()).hexdigest()
     return product
@@ -848,7 +851,7 @@ def _classify_response(raw) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, spm_cnt: str) -> dict:
+def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, spm_cnt: str, *, on_send=None) -> dict:
     global _last_request_at
     check_sync_circuit()
 
@@ -894,6 +897,8 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
             remaining = REQUEST_INTERVAL - (time.monotonic() - _last_request_at)
             if remaining > 0:
                 time.sleep(remaining)
+            if on_send is not None:
+                on_send()
             with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
                 raw_body = response.read(MAX_RESPONSE_BYTES + 1)
             _last_request_at = time.monotonic()
@@ -928,20 +933,27 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
 
 def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = False,
               previous_snapshot: dict | None = None, before_request=None, item_ids=None, resume_cached=False,
-              progress=None, refresh_all=False) -> dict:
-    if (not isinstance(include_details, bool) or not isinstance(resume_cached, bool) or not isinstance(refresh_all, bool)
+              progress=None, refresh_all=False, verify_only=False) -> dict:
+    if (not isinstance(verify_only, bool) or (verify_only and include_details)
+            or (refresh_all and (resume_cached or item_ids is not None))
+            or not isinstance(include_details, bool) or not isinstance(resume_cached, bool) or not isinstance(refresh_all, bool)
             or ((resume_cached or refresh_all) and not include_details) or (progress is not None and not callable(progress))):
         raise ShopSyncError("sync_error", "商品同步选项无效")
     if not _sync_gate.acquire(blocking=False):
         raise ShopSyncError("sync_busy", "已有店铺同步正在进行，请稍后再试")
     started_at = time.monotonic()
     try:
-        from catalog_sync import CATALOG_MAX_ITEMS, CATALOG_MAX_SECONDS, DETAIL_REQUEST_INTERVAL, can_resume_snapshot, merge_cached_details, refresh_catalog_details, validate_item_ids, report_progress
+        from catalog_sync import (
+            CATALOG_MAX_ITEMS, CATALOG_MAX_SECONDS, DETAIL_API, DETAIL_BATCH_SIZE, DETAIL_REQUEST_INTERVAL,
+            INCREMENTAL_BATCH_SIZE, INCREMENTAL_PAGE_LIMIT, can_resume_snapshot, merge_cached_details,
+            refresh_catalog_details, validate_item_ids, report_progress, request_counts, CatalogProgressWriter,
+            pending_details,
+        )
+        requests = progress.requests if isinstance(progress, CatalogProgressWriter) else request_counts()
         item_ids = validate_item_ids(item_ids)
         if item_ids is not None and not include_details:
             raise ShopSyncError("sync_error", "指定商品刷新需要启用详情同步")
         normalized, cookies = parse_cookie_header(cookie_header)
-        transport = request_func or (lambda api, data, spm: _request(normalized, cookies, api, data, spm))
         last_call_at = None
         def call(api, data, spm):
             nonlocal last_call_at
@@ -954,42 +966,73 @@ def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = 
                 if before_request is not None:
                     before_request()
             last_call_at = time.monotonic()
-            return transport(api, data, spm)
+            def record():
+                key = {PROFILE_API: "profile", PRODUCTS_API: "listing", DETAIL_API: "detail"}[api]
+                requests[key] += 1
+                requests["total"] += 1
+            if request_func is not None:
+                record()
+                return request_func(api, data, spm)
+            return _request(normalized, cookies, api, data, spm, on_send=record)
+
         maximum_seconds = CATALOG_MAX_SECONDS if include_details else SYNC_MAX_SECONDS
         item_limit = CATALOG_MAX_ITEMS if include_details else MAX_ITEMS
         page_limit = math.ceil(item_limit / PAGE_SIZE) if include_details else MAX_PAGES
 
         reference = account_ref(cookies)
         active_only = include_details or os.environ.get("SAAS_CUSTOMER_SERVICE_ONLY") == "1"
+        if not isinstance(previous_snapshot, dict) or previous_snapshot.get("account_ref") != reference:
+            previous_snapshot = None
         if active_only and previous_snapshot:
             previous_snapshot = active_catalog_snapshot(previous_snapshot)
-        if resume_cached and can_resume_snapshot(previous_snapshot, reference, item_ids):
+        prior = previous_snapshot or {}
+        previous_items = prior.get("products") or []
+        incremental = include_details and not refresh_all
+        if incremental:
+            page_limit = min(page_limit, INCREMENTAL_PAGE_LIMIT)
+        if item_ids and not can_resume_snapshot(previous_snapshot, reference, item_ids):
+            raise ShopSyncError("sync_error", "请先同步当前账号的商品列表")
+        if (resume_cached or item_ids) and can_resume_snapshot(previous_snapshot, reference, item_ids):
+            full_batch = bool((prior.get("catalog_sync") or {}).get("full_review"))
             report_progress(progress, "listing", total=0, skipped=len(previous_snapshot["products"]))
             if before_request is not None:
                 before_request()
             items, receipt = refresh_catalog_details(previous_snapshot["products"], cookies["unb"], call,
                 deadline=started_at + maximum_seconds, before_request=before_request, item_ids=item_ids,
-                progress=progress, refresh_all=refresh_all)
-            receipt["resumed_cached"] = True
+                progress=progress, batch_size=DETAIL_BATCH_SIZE if full_batch else INCREMENTAL_BATCH_SIZE)
+            receipt.update(resumed_cached=True, requests=requests, attempted=requests["detail"], full_review=full_batch,
+                           mode="single" if item_ids else "continue")
             return {**previous_snapshot, "products": items, "product_count": len(items), "catalog_sync": receipt,
                     "list_synced_at": previous_snapshot.get("list_synced_at") or previous_snapshot.get("synced_at", ""),
                     "synced_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
 
         if include_details:
             report_progress(progress, "listing", total=None)
-        profile = _classify_response(call(PROFILE_API, {}, "a21ybx.im.0.0"))
-        # Some account responses expose the authenticated numeric ID.  When
-        # present, require it to agree with ``unb`` so a mixed Cookie header
-        # cannot bind one seller's profile to another seller's snapshot.  A
-        # response without an ID remains compatible with older mtop shapes.
-        profile_id = _profile_id(profile)
-        if profile_id and profile_id != cookies.get("unb", ""):
-            raise ShopSyncError("cookie_invalid", "登录账号与闲鱼店铺信息不匹配，请重新登录")
-        nickname = _profile_text(profile, _PROFILE_NICK_KEYS, 80) or _cookie_nickname(cookies)
+        # The service loads only a snapshot verified against the saved
+        # seller. Changing credentials always requires a fresh profile check.
+        nickname = prior.get("nickname") if include_details else ""
         if not nickname:
-            raise ShopSyncError("profile_missing", "已验证账号，但没有读取到闲鱼昵称，请稍后重试")
+            profile = _classify_response(call(PROFILE_API, {}, "a21ybx.im.0.0"))
+            profile_id = _profile_id(profile)
+            if profile_id and profile_id != cookies["unb"]:
+                raise ShopSyncError("cookie_invalid", "登录账号与闲鱼店铺信息不匹配，请重新登录")
+            nickname = _profile_text(profile, _PROFILE_NICK_KEYS, 80) or _cookie_nickname(cookies)
+            if not nickname:
+                raise ShopSyncError("profile_missing", "已验证账号，但没有读取到闲鱼昵称，请稍后重试")
 
         synced_at = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())
+        if verify_only:
+            # Never update the list timestamp or discard unfinished batches.
+            return {"version": 1, "synced_at": "", "list_synced_at": "", "truncated": False,
+                    **prior, "account_ref": reference, "nickname": nickname,
+                    "products": previous_items, "product_count": len(previous_items),
+                    "verified_at": synced_at, "verification_requests": requests}
+
+        if incremental and previous_items:
+            previous_items = pending_details(previous_items)
+            previous_snapshot = {**prior, "products": previous_items}
+        known = {str(p["id"]): p for p in previous_items}
+        removed = set()
         items: list[dict] = []
         seen: set[str] = set()
         page = 1
@@ -1011,8 +1054,10 @@ def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = 
                     "a21ybx.item.0.0",
                 )
             )
+            if include_details and not isinstance(data.get("cardList"), list) and not isinstance(data.get("topItem"), dict):
+                raise ShopSyncError("platform_error", "商品列表格式异常，已保留上次的商品资料")
             before = len(seen)
-
+            reached_known = False
             candidates = []
             if page == 1 and isinstance(data.get("topItem"), dict):
                 candidates.append(data["topItem"])
@@ -1021,9 +1066,16 @@ def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = 
             for candidate_index, candidate in enumerate(candidates):
                 card = candidate.get("cardData", candidate) if isinstance(candidate, dict) else None
                 product = extract_product(card, synced_at)
-                if product and product["id"] not in seen:
+                if not product:
+                    continue
+                # A pinned item can appear on every visit regardless of age.
+                if candidate is not data.get("topItem") and product["id"] in known:
+                    reached_known = True
+                if product["id"] not in seen:
                     seen.add(product["id"])
                     if active_only and not is_active_product(product):
+                        if product["status"] in {"已下架", "已售出", "已卖出", "卖出", "已删除", "交易成功", "草稿"}:
+                            removed.add(product["id"])
                         continue
                     items.append(product)
                     if len(items) >= item_limit:
@@ -1039,25 +1091,42 @@ def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = 
             has_next = next_page is True or next_page == 1 or (
                 isinstance(next_page, str) and next_page.strip().lower() in {"1", "true", "yes"}
             )
+            stop_early = incremental and reached_known
             if include_details:
-                end = not has_next or len(seen) == before or page == page_limit or len(items) >= item_limit
+                end = not has_next or stop_early or len(seen) == before or page == page_limit or len(items) >= item_limit
                 report_progress(progress, "listing", total=page if end else None, completed=page, succeeded=page)
-            if not has_next or len(seen) == before:
+            if not has_next:
                 break
-            if page == page_limit or len(items) >= item_limit:
+            if stop_early or len(seen) == before or page == page_limit or len(items) >= item_limit:
                 truncated = True
                 break
             page += 1
 
-        reference = account_ref(cookies)
+        # Partial lists are not evidence of removal. Full reviews prune
+        # absent items only after reaching the end of a valid listing.
         items = merge_cached_details(items, previous_snapshot, reference)
+        new_count = sum(p["id"] not in known for p in items)
+        retained = []
+        if incremental or (include_details and truncated):
+            fetched = {p["id"] for p in items}
+            retained = [dict(p) for key, p in known.items() if key not in fetched and key not in removed]
+            truncated = truncated or bool(retained)
         catalog_summary = None
         if include_details:
             items, catalog_summary = refresh_catalog_details(
                 items, cookies["unb"], call, deadline=started_at + maximum_seconds,
                 before_request=before_request, item_ids=item_ids,
                 progress=progress, refresh_all=refresh_all,
+                batch_size=DETAIL_BATCH_SIZE if refresh_all else INCREMENTAL_BATCH_SIZE,
             )
+            if retained:
+                # Do not spend this scan's request budget outside its window.
+                # Only explicit continuation can work through the rest.
+                items.extend(retained)
+                if any(p.get("detail_sync_status") != "ready" for p in retained):
+                    catalog_summary["status"] = "partial"
+            catalog_summary.update(requests=requests, attempted=requests["detail"], mode="full" if refresh_all else "incremental",
+                                   full_review=refresh_all, new_count=new_count)
         snapshot = {
             "version": 1,
             "account_ref": reference,
@@ -1085,6 +1154,9 @@ def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = 
         snapshot["catalog_sync"] = {"status": "partial", "requested": 0, "attempted": 0,
                                     "eligible": counts["pending"], **counts, "remaining_pending": counts["pending"],
                                     "skipped_ready": counts["ready"], "skipped_failed": counts["failed"],
+                                    "requests": requests, "restart_listing": not resume_cached,
+                                    "full_review": refresh_all or (resume_cached and bool((prior.get("catalog_sync") or {}).get("full_review"))),
+                                    "mode": "full" if refresh_all else "continue" if resume_cached else "incremental",
                                     "stopped_reason": "paused", "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         return snapshot
     finally:

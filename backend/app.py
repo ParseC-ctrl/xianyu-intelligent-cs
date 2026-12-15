@@ -1404,6 +1404,7 @@ class ReplySettingsIn(BaseModel):
 
 
 class CatalogSyncIn(BaseModel):
+    continue_batch: bool = Field(default=False, strict=True)
     refresh_all: bool = Field(default=False, strict=True)
     item_ids: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
@@ -1894,7 +1895,7 @@ def _sync_account_state(
             "enabled": True,
             "last_error_code": "",
             "last_verified_at": now,
-            "last_sync_at": now,
+            **({} if snapshot.get("verification_requests") else {"last_sync_at": now}),
         }
         # A user-entered shop name is authoritative.  Only seed the display
         # name from Xianyu the first time a connection is verified.
@@ -2772,6 +2773,7 @@ def _run_shop_sync_inner(
     replace_cookie: bool,
     account=None,
     before_replace_persist=None,
+    qr_counts=None,
     connection_lease=None,
 ) -> dict:
     def persist_verified_state(uid, code, snapshot, account=None):
@@ -2782,7 +2784,12 @@ def _run_shop_sync_inner(
             key = str(account["account_key"]) if account is not None else "default"
             write_secret(uid, "mtop_cookies.json", "{}", key)
             _clear_auth_status(uid, key)
-            write_secret(uid, "connection_receipt.json", json.dumps({"authorized_at": time.time()}), key)
+            receipt = {"authorized_at": time.time()}
+            if snapshot.get("verification_requests"):
+                counts = dict(qr_counts or {})
+                counts["profile"] = snapshot["verification_requests"]["profile"]
+                receipt["requests"] = {**counts, "total": sum(counts.values())}
+            write_secret(uid, "connection_receipt.json", json.dumps(receipt), key)
 
     try:
         return run_shop_sync_inner(
@@ -2815,6 +2822,7 @@ def _run_shop_sync(
     replace_cookie: bool,
     account=None,
     before_replace_persist=None,
+    qr_counts=None,
     connection_lease=None,
 ) -> dict:
     """Run one sync through a durable, account-scoped idempotent job."""
@@ -2900,7 +2908,7 @@ def _run_shop_sync(
             replace_cookie,
             account,
             before_replace_persist=before_replace_persist,
-            connection_lease=connection_lease,
+            connection_lease=connection_lease, qr_counts=qr_counts,
         )
     except HTTPException as error:
         detail = error.detail if isinstance(error.detail, dict) else {}
@@ -2945,7 +2953,7 @@ def _shop_sync_payload(snapshot: dict) -> dict:
         "product_count": int(snapshot.get("product_count") or 0),
         "synced_at": checked_at,
         "truncated": bool(snapshot.get("truncated")),
-        "cookie_status": sync_status_payload("verified", checked_at=checked_at),
+        "cookie_status": sync_status_payload("verified", checked_at=snapshot.get("verified_at") or checked_at),
     }
     if isinstance(snapshot.get("catalog_sync"), dict):
         payload["catalog_sync"] = snapshot["catalog_sync"]
@@ -3068,9 +3076,10 @@ def _catalog_paused(user_id, account_key):
         return True
 
 
-def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False):
-    if not isinstance(refresh_all, bool) or (refresh_all and item_ids is not None):
-        raise HTTPException(400, "全量复查与单件刷新不能同时选择")
+def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, continue_batch=False):
+    if (not isinstance(refresh_all, bool) or not isinstance(continue_batch, bool)
+            or sum((refresh_all, continue_batch, item_ids is not None)) > 1):
+        raise HTTPException(400, "全量同步、继续下一批和单件刷新只能选择一种")
     lease, owner = _acquire_account_lease("catalog-enqueue", {"id": user_id}, account, lease_seconds=45,
         busy_message="商品同步任务正在创建", unavailable_message="商品同步暂时不可用")
     try:
@@ -3101,28 +3110,28 @@ def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False):
                     raise HTTPException(409, "已有同步任务，请待其完成后再重新检查全部详情")
                 return job
         bucket = int(time.time() // max(SYNC_COOLDOWN_SECONDS, 1))
-        previous = load_verified_snapshot(user_id, key) or {}
-        receipt = previous.get("catalog_sync") or {}
-        resume_cached = bool(previous and item_ids)
-        if previous and receipt.get("remaining_pending", 0):
-            try:
-                stamp = datetime.fromisoformat(str(previous.get("list_synced_at") or previous.get("synced_at", "")).replace("Z", "+00:00"))
-                age = time.time() - stamp.timestamp()
-                resume_cached = resume_cached or 0 <= age < 86400
-            except (ValueError, TypeError, OverflowError):
-                pass
-        if refresh_all:
-            resume_cached = False
-        settings = _catalog_settings(user_id, str(account["account_key"]))
-        job = db.enqueue_job(user_id, "shop_sync", f"catalog:{bucket}:{fingerprint}:{hashlib.sha256(json.dumps({"item_ids": item_ids, "refresh_all": refresh_all}).encode()).hexdigest()[:12]}",
-            account_id=account["id"], payload={"replace_cookie": False, "cookie_fingerprint": fingerprint, "include_details": True, "account_generation": int(account["generation"] or 0), "item_ids": item_ids, "resume_cached": resume_cached, "refresh_all": refresh_all}, max_attempts=1)
-        if job["status"] == "completed" and item_ids is None:
+        # A fresh click always checks the front of the list. Only a deliberate
+        # continuation (or a selected item) can reuse the previous inventory.
+        resume_cached = item_ids is not None
+        restart_listing = False
+        if continue_batch:
             previous = load_verified_snapshot(user_id, key) or {}
             receipt = previous.get("catalog_sync") or {}
-            if receipt.get("remaining_pending", 0) or receipt.get("stopped_reason") == "paused":
-                job = db.enqueue_job(user_id, "shop_sync", f"catalog-next:{fingerprint}:{time.time_ns()}",
-                    account_id=account["id"], payload={"replace_cookie": False, "cookie_fingerprint": fingerprint,
-                    "include_details": True, "account_generation": int(account["generation"] or 0), "item_ids": None, "resume_cached": resume_cached, "refresh_all": False}, max_attempts=1)
+            restart_listing = receipt.get("restart_listing") is True
+            if restart_listing:
+                refresh_all = receipt.get("full_review") is True
+            else:
+                resume_cached = bool(receipt.get("remaining_pending"))
+        settings = _catalog_settings(user_id, key)
+        options = {"item_ids": item_ids, "refresh_all": refresh_all, "resume_cached": resume_cached}
+        digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()[:12]
+        payload = {"replace_cookie": False, "cookie_fingerprint": fingerprint, "include_details": True,
+                   "account_generation": int(account["generation"] or 0), **options}
+        job = db.enqueue_job(user_id, "shop_sync", f"catalog:{bucket}:{fingerprint}:{digest}",
+                             account_id=account["id"], payload=payload, max_attempts=1)
+        if job["status"] == "completed" and continue_batch and (resume_cached or restart_listing):
+            job = db.enqueue_job(user_id, "shop_sync", f"catalog-next:{fingerprint}:{time.time_ns()}",
+                                 account_id=account["id"], payload=payload, max_attempts=1)
         settings["last_enqueued_at"] = time.time()
         write_secret(user_id, "catalog_sync_settings.json", json.dumps(settings), str(account["account_key"]))
         return job
@@ -3178,6 +3187,8 @@ def get_customer_catalog_progress(job_id: int, user=Depends(Auth.current_user), 
                   "remaining", "batch_total", "batch_completed", "remaining_after_batch", "current_item_id",
                   "skipped", "eta_seconds", "eta_confidence", "started_at", "updated_at")
         public = {key: value.get(key) for key in fields}
+        from catalog_sync import public_counts
+        public["requests"] = public_counts(value.get("requests"))
         if row["status"] == "dead_letter":
             public.update(status="failed", eta_seconds=None)
         elif row["status"] == "completed" and public.get("status") == "running":
@@ -3190,7 +3201,9 @@ def get_customer_catalog_progress(job_id: int, user=Depends(Auth.current_user), 
 @app.post("/api/bot/catalog/sync")
 def sync_customer_catalog(body: CatalogSyncIn | None = None, user=Depends(Auth.current_user), account=Depends(current_shop_account)):
     _require_permission(user, "shop.configure")
-    return _async_job_response(_enqueue_catalog_sync(user["id"], account, body.item_ids if body else None, body.refresh_all if body else False), account)
+    options = body or CatalogSyncIn()
+    return _async_job_response(_enqueue_catalog_sync(user["id"], account, options.item_ids,
+                                                     options.refresh_all, options.continue_batch), account)
 
 
 @app.post("/api/bot/catalog/pause")
@@ -3204,7 +3217,7 @@ def pause_customer_catalog(user=Depends(Auth.current_user), account=Depends(curr
 def resume_customer_catalog(user=Depends(Auth.current_user), account=Depends(current_shop_account)):
     _require_permission(user, "shop.configure")
     write_secret(user["id"], "catalog_sync_control.json", json.dumps({"version": 1, "paused": False}), str(account["account_key"]))
-    return _async_job_response(_enqueue_catalog_sync(user["id"], account), account)
+    return _async_job_response(_enqueue_catalog_sync(user["id"], account, continue_batch=True), account)
 
 
 @app.get("/api/bot/catalog/settings")
@@ -4044,6 +4057,10 @@ def get_bot_status(
         authorized_at = receipt.get("authorized_at")
         if type(authorized_at) in (int, float) and 0 < authorized_at <= time.time():
             result["last_authorized_at"] = authorized_at
+            counts = receipt.get("requests")
+            if isinstance(counts, dict):
+                result["login_requests"] = {k: counts[k] for k in ("generate", "poll", "confirm", "session", "profile", "total")
+                                            if type(counts.get(k)) is int and 0 <= counts[k] <= 1000}
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     # Account-private local status only: no platform probe or token renewal.
@@ -5618,6 +5635,8 @@ def complete_xianyu_login(
             account=account,
             before_replace_persist=pause_worker_after_verification,
             connection_lease=lease,
+            qr_counts=qr_logins.request_counts(user["id"], body.login_id, account_key)
+                if hasattr(qr_logins, "request_counts") else None,
         )
 
     def run_complete_sync():

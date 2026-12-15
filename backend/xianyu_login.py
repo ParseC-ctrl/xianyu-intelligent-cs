@@ -118,6 +118,7 @@ class _Login:
     error_code: str = ""
     consumed: bool = False
     consuming: bool = False
+    requests: dict = field(default_factory=lambda: {"generate": 0, "poll": 0, "confirm": 0, "session": 0})
     last_poll_at: float = 0.0
     session_closed: bool = False
     connection_lease: object = field(default=None, repr=False)
@@ -519,6 +520,8 @@ class XianyuLoginManager:
                 if self._items.get(item.login_id) is not item or now >= item.expires_at:
                     raise XianyuLoginError("login_expired")
                 self._renew(item, max(1, item.expires_at - now) + self._timeout + 10)
+                key = {GENERATE_URL: "generate", QUERY_URL: "poll", LOGIN_URL: "confirm", MTOP_URL: "session"}[url]
+                item.requests[key] += 1
             response = item.session.request(method, url, **kwargs)
             return _response_json(response, url)
         except (XianyuLoginError, ShopSyncError):
@@ -805,6 +808,11 @@ class XianyuLoginManager:
                 raise
             item.consuming = True
             return item.cookie_header
+
+    def request_counts(self, user_id, login_id, account_key=DEFAULT_ACCOUNT_ID):
+        item, _ = self._get(user_id, login_id, account_key)
+        with self._lock:
+            return dict(item.requests)
 
     def connection_lease(self, user_id, login_id, account_key=DEFAULT_ACCOUNT_ID):
         item, now = self._get(user_id, login_id, account_key)

@@ -145,10 +145,13 @@ def main():
             "phase": "details", "status": "running", "total": 4, "completed": 2, "succeeded": 2,
             "failed": 0, "remaining": 2, "batch_total": 4, "batch_completed": 2, "remaining_after_batch": 0,
             "eta_seconds": 14, "eta_confidence": "estimated", "started_at": time.time(), "updated_at": time.time()}
+        progress["requests"] = {"profile": 0, "listing": 1, "detail": 2, "total": 3, "extra": "discard"}
         app.write_secret(1, "catalog_progress.json", json.dumps(progress), "default")
         with patch.object(app, "read_secret", side_effect=read_new):
             observed = client.get("/api/bot/catalog/progress", params={"job_id": next_job["id"]})
             assert observed.status_code == 200 and observed.json()["progress"]["completed"] == 2
+            assert observed.json()["progress"]["requests"] == {"profile": 0, "listing": 1, "detail": 2, "total": 3}
+            assert client.post("/api/bot/catalog/sync", json={"refresh_all": True, "continue_batch": True}, headers=headers).status_code == 400
             assert "cookie_fingerprint" not in observed.text and "account_generation" not in observed.text
             assert client.get("/api/bot/catalog/progress", params={"job_id": old_row["id"]}).json()["progress"] is None
             assert client.get("/api/bot/catalog/progress", params={"job_id": 999999}).status_code == 404
@@ -303,6 +306,39 @@ def main():
         assert consumer._process({"id": 9, "kind": "ops_run"}) == "failed"
         consumer._process_ops.assert_not_called()
         assert consumer._fail.call_args.args[1] == "customer_feature_disabled"
+        # A new login may not replace an unfinished catalogue or replay its
+        # earlier risk result. Use the real signed transport with synthetic HTTP.
+        import shop_sync
+        ref = shop_sync.account_ref({"unb": "900001"})
+        app.write_secret(1, "cookies.txt", old_cookie, "default")
+        old_time = "2026-01-01T00:00:00+0000"
+        shop_sync.save_snapshot(1, {"version": 1, "nickname": "模拟店", "account_ref": ref,
+            "products": [{"id": "101", "status": "在售", "detail_sync_status": "pending"}],
+            "synced_at": old_time, "list_synced_at": old_time, "product_count": 1,
+            "catalog_sync": {"remaining_pending": 1, "stopped_reason": "risk_control", "status": "partial"}})
+        app.db.update_shop_account(1, account_id=account["id"], account_ref=ref, last_sync_at=123)
+        account = app.db.get_shop_account(1, account_key="default")
+        class Profile:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self, size):
+                return json.dumps({"ret": ["SUCCESS"], "data": {"userId": "900001", "nick": "合成店"}}).encode()
+        with patch.object(shop_sync.urllib.request, "urlopen", return_value=Profile()) as http:
+            result = app._run_shop_sync(1, new_cookie, True, account=account, qr_counts={"poll": 3, "generate": 1})
+            assert http.call_count == 1 and shop_sync.PROFILE_API in http.call_args.args[0].full_url
+            assert app._shop_sync_payload(result)["connected"] is True
+            assert app.db.get_shop_account(1, account_key="default")["last_sync_at"] == 123
+            assert client.get("/api/bot/status").json()["login_requests"]["total"] == 5
+            listing = client.get("/api/bot/catalog").json()
+            assert listing["synced_at"] == old_time and listing["products"][0]["id"] == "101"
+            assert listing["catalog_sync"]["remaining_pending"] == 1
+            assert http.call_count == 1
+            # New scan and explicit continuation have distinct enqueue policies.
+            with patch.object(app.db, "enqueue_job", return_value={"status": "queued"}) as queued:
+                app._enqueue_catalog_sync(1, account)
+                assert queued.call_args.kwargs["payload"]["resume_cached"] is False
+                app._enqueue_catalog_sync(1, account, continue_batch=True)
+                assert queued.call_args.kwargs["payload"]["resume_cached"] is True
         # Dedicated startup has no automatic update network tasks.
         with patch.dict(os.environ, {"SAAS_TESTING": "0"}), patch.object(app, "_services_started", False), patch.object(app, "_watchdog_thread", object()), patch.object(app, "maintenance_watcher") as watcher, patch.object(app, "update_api") as updater, patch.object(app, "update_probe") as probe, patch.object(app, "restore_desired_workers"):
             REAL_START_SERVICES()

@@ -20,7 +20,8 @@ DETAIL_REQUEST_INTERVAL = max(3.0, min(float(os.environ.get("SAAS_CATALOG_SYNC_R
 STOP_CODES = frozenset({"risk_control", "verification_required", "account_restricted", "cookie_expired",
                         "risk_cooldown", "platform_busy", "detail_identity_mismatch"})
 BLOCKING_CODES = STOP_CODES - {"detail_identity_mismatch"}
-DETAIL_CACHE_TTL_SECONDS = 7 * 86400
+INCREMENTAL_BATCH_SIZE = 5
+INCREMENTAL_PAGE_LIMIT = 3
 CATALOG_PROGRESS_NAME = "catalog_progress.json"
 
 
@@ -34,11 +35,23 @@ def report_progress(callback, phase, *, total, completed=0, succeeded=0, failed=
                   "remaining_after_batch": remaining_after_batch})
 
 
+def request_counts():
+    return {"profile": 0, "listing": 0, "detail": 0, "total": 0}
+
+
+def public_counts(value):
+    keys = request_counts()
+    if not isinstance(value, dict) or not all(type(value.get(k)) is int and 0 <= value[k] <= 1000 for k in keys):
+        return None
+    return {k: value[k] for k in keys}
+
+
 class CatalogProgressWriter:
     """Fenced account-private stage receipts; no product content is accepted."""
     def __init__(self, storage, user_id, account_key, identity, ensure_current, clock=None):
         self.storage, self.user_id, self.account_key = storage, user_id, account_key
         self.identity, self.ensure_current = dict(identity), ensure_current
+        self.requests = request_counts()
         self.clock = clock or time.monotonic
         self.started_at, self.phase, self.phase_started, self.last = _now(), "", self.clock(), {}
 
@@ -54,7 +67,7 @@ class CatalogProgressWriter:
             count = value.get(key, 0)
             if count is None and key in {"total", "remaining", "batch_total"}:
                 clean[key] = None
-            elif isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 1000:
+            elif isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 1000000:
                 clean[key] = count
             else:
                 raise ValueError("invalid catalog progress count")
@@ -66,7 +79,7 @@ class CatalogProgressWriter:
         if status not in {"running", "completed", "partial", "paused", "failed"}:
             raise ValueError("invalid catalog progress status")
         payload = {"version": 1, **self.identity, "started_at": self.started_at, "updated_at": _now(),
-                   **clean, "eta_seconds": eta, "eta_confidence": "estimated" if eta is not None else "learning", "status": status}
+                   **clean, "requests": self.requests, "eta_seconds": eta, "eta_confidence": "estimated" if eta is not None else "learning", "status": status}
         # Atomic account storage supplies 0600 files and refuses symlink paths.
         self.storage.write_text(self.user_id, self.account_key, CATALOG_PROGRESS_NAME,
                                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
@@ -75,22 +88,34 @@ class CatalogProgressWriter:
     def finish(self, status):
         if self.last:
             self(self.last, status=status)
+            print("[catalog-requests]", json.dumps({"job_id": self.identity["job_id"], "status": status,
+                                                    **self.requests}), flush=True)
 
 
 def pending_details(items, *, refresh_all=False, now=None):
     if not isinstance(refresh_all, bool):
         raise ShopSyncError("sync_error", "全部详情刷新选项无效")
-    current = now or datetime.now(timezone.utc)
     result = []
     for item in items:
         product = dict(item)
+        # A manual full review includes previously failed rows. Age alone
+        # never invalidates verified content, even across a new login.
+        if refresh_all:
+            product["detail_sync_status"] = "pending"
+            product["detail_refresh_requested"] = True
+        elif (product.get("detail_sync_status") == "pending" and not product.get("detail_refresh_requested")
+              and not product.get("list_content_fingerprint") and product.get("list_fingerprint")
+              and product.get("description_source") == "detail" and product.get("description")
+              and "image_urls" in product and isinstance(product.get("sku_check"), dict)):
+            # Older releases queued unchanged details after seven days. They
+            # retained SKU evidence only for unchanged listings.
+            product["detail_sync_status"] = "ready"
         if product.get("detail_sync_status") == "ready":
             try:
                 stamp = datetime.fromisoformat(str(product.get("detail_synced_at", "")))
-                stale = stamp.tzinfo is None or (current - stamp).total_seconds() > DETAIL_CACHE_TTL_SECONDS
             except (ValueError, TypeError):
-                stale = True
-            if refresh_all or stale:
+                stamp = None
+            if stamp is None or stamp.tzinfo is None:
                 product["detail_sync_status"] = "pending"
         result.append(product)
     return result
@@ -113,7 +138,7 @@ def validate_item_ids(item_ids):
 def can_resume_snapshot(snapshot, reference, item_ids=None):
     if not isinstance(snapshot, dict) or snapshot.get("account_ref") != reference or not isinstance(snapshot.get("products"), list):
         return False
-    if item_ids:
+    if item_ids or (snapshot.get("catalog_sync") or {}).get("remaining_pending"):
         return True
     try:
         stamp = datetime.fromisoformat(str(snapshot.get("list_synced_at") or snapshot.get("synced_at", "")))
@@ -161,7 +186,12 @@ def _same_product(listed, cached):
 
 def _listing_unchanged(listed, cached):
     if cached.get("list_fingerprint"):
-        return listed.get("list_fingerprint") == cached["list_fingerprint"]
+        if listed.get("list_fingerprint") == cached["list_fingerprint"]:
+            return True
+        # A price edit can also move the platform's modification timestamp.
+        return bool(listed.get("price") != cached.get("price")
+                    and listed.get("list_content_fingerprint")
+                    and listed["list_content_fingerprint"] == cached.get("list_content_fingerprint"))
     # Migrate a verified v1 cache only if old listing provenance is present
     # and every retained reliable listing field still agrees. A current list
     # body has no old independent source to compare, so must be refreshed once.
@@ -190,6 +220,8 @@ def merge_cached_details(items, previous_snapshot, account_reference):
             for key in ("description", "description_source", "detail_synced_at", "detail_sync_status", "detail_error_code", "image_urls", "sku_check_pending"):
                 if key in old:
                     product[key] = old[key]
+            if old.get("detail_refresh_requested"):
+                product["detail_refresh_requested"] = True
             if unchanged and "sku_check" in old:
                 product["sku_check"] = old["sku_check"]
             else:
@@ -206,6 +238,7 @@ def merge_cached_details(items, previous_snapshot, account_reference):
                 if old.get("codes_source"):
                     product["codes_source"] = old["codes_source"]
             if not unchanged or "image_urls" not in old:
+                product["detail_refresh_requested"] = True
                 product["detail_sync_status"] = "pending"
                 product.pop("detail_error_code", None)
         elif old and _listing_unchanged(listed, old) and old.get("detail_sync_status") == "failed":
@@ -243,11 +276,12 @@ def _detail_record(data, item_id, seller_id, stamp, listed_title="", listed_merc
 
 
 def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=None,
-                            item_ids=None, progress=None, refresh_all=False, clock=time.monotonic, sleeper=time.sleep):
+                            item_ids=None, progress=None, refresh_all=False, batch_size=DETAIL_BATCH_SIZE,
+                            clock=time.monotonic, sleeper=time.sleep):
     item_ids = validate_item_ids(item_ids)
     products = pending_details(items, refresh_all=refresh_all)
     eligible = [item for item in products if item.get("detail_sync_status", "pending") == "pending"]
-    selected = ([item for item in products if item["id"] in item_ids] if item_ids is not None else eligible[:DETAIL_BATCH_SIZE])
+    selected = ([item for item in products if item["id"] in item_ids] if item_ids is not None else eligible[:batch_size])
     skipped_ready = sum(item.get("detail_sync_status") == "ready" for item in products if item not in selected)
     skipped_failed = sum(item.get("detail_sync_status") == "failed" for item in products if item not in selected)
     for item in selected:
@@ -291,6 +325,7 @@ def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=
             product["codes_source"] = detail["codes_source"]
             product["image_urls"] = detail["image_urls"]
             product.pop("sku_check", None)
+            product.pop("detail_refresh_requested", None)
             if detail["merchant_code"]:
                 product["merchant_code"] = detail["merchant_code"]
                 product["merchant_code_source"] = detail["merchant_code_source"]

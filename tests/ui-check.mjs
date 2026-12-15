@@ -5709,13 +5709,40 @@ async function checkCustomerAccounts(browser, baseUrl) {
   fixtures.authCapabilities = { ...saved.authCapabilities, customer_service_only: true };
   fixtures.shopAccounts = [{ ...saved.shopAccounts[0], running: true }];
   fixtures.accountData = {};
-  fixtures.bot = { ...saved.bot, running: true, auth_history: [{ event: "renewal_failed", code: "response_invalid", at: 123 }] };
+  fixtures.bot = { ...saved.bot, running: true, login_requests: { total: 8, profile: 1, poll: 5 },
+    auth_history: [{ event: "renewal_failed", code: "response_invalid", at: 123 }] };
   fixtures.apiRequests = [];
   const { page, evidence } = await desktopContractPage(browser, baseUrl);
   try {
+    const submissions = [];
+    await page.route(/\/api\/bot\/catalog(?:\/sync)?$/, async (route) => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        submissions.push(request.postDataJSON());
+        return route.fulfill({ json: { ok: true } });
+      }
+      return route.fulfill({ json: {
+        account_identity: "a".repeat(24), products: [], paused: false,
+        catalog_sync: { status: "partial", mode: "incremental", remaining_pending: 2, attempted: 1,
+          requests: { profile: 0, listing: 1, detail: 1, total: 2 } },
+      } });
+    });
     await desktopLogin(page, fixtures.me.username);
+    await openView(page, "catalog");
+    await page.locator("#customerCatalogNextBatch").waitFor({ state: "visible" });
+    assert.match(await page.locator("#customerCatalogRequests").textContent(), /共请求闲鱼 2 次.*商品列表 1 次.*商品详情 1 次/);
+    assert.deepEqual(submissions, []);
+    for (const selector of ["#customerCatalogSync", "#customerCatalogNextBatch", "#customerCatalogRefreshAll"]) {
+      if (selector.endsWith("RefreshAll")) await page.locator(".catalog-more-actions summary").click();
+      const submitted = page.waitForResponse((r) => r.url().endsWith("/api/bot/catalog/sync"));
+      await page.locator(selector).click();
+      await submitted;
+      await page.waitForFunction(() => !document.querySelector("#customerCatalogSync").disabled);
+    }
+    assert.deepEqual(submissions, [{}, { continue_batch: true }, { refresh_all: true }]);
     await openView(page, "shops");
     await page.locator("#shopAuthHistory").waitFor({ state: "attached" });
+    assert.match(await page.locator("#shopLoginRequests").textContent(), /8 次.*账号验证 1 次/);
     assert.match(await page.locator("#shopAuthHistory").textContent(), /暂未确认登录状态/);
     await page.fill("#shopAccountPanelNameInput", "模拟二店");
     const qrStarted = page.waitForResponse((r) => r.url().endsWith("/api/bot/login/start"));
