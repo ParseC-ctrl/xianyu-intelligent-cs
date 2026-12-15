@@ -1404,6 +1404,21 @@ def _status_view(sync_status: str, cookies_set: bool, snapshot: dict | None, pro
     }
 
 
+def _previous_catalog_limit(user_id, account_key, reference, saved, auth):
+    """Separate a retired product endpoint from this account's message login."""
+    if (not reference or not saved or saved.get("code") != "risk_control"
+            or saved.get("account_ref") != reference
+            or auth["needs_human"] or auth["session"]["state"] != "VALID"
+            or not auth["updated_at"]
+            or auth["code"] not in {"ok", "network_error", "platform_busy", "token_unavailable", "response_invalid"}):
+        return False
+    import guanjia_api
+    from catalog_requests import HISTORY_FILE, historical_product_limit
+    if not guanjia_api.enabled() or not guanjia_api.matches_account({"account_ref": reference}):
+        return False
+    return historical_product_limit(read_secret(user_id, HISTORY_FILE, account_key), reference, saved["checked_at"])
+
+
 def status(
     user_id: int,
     account_key: str | None = DEFAULT_ACCOUNT_ID,
@@ -1441,11 +1456,15 @@ def status(
             or saved_state.get("account_ref") == current_account_ref
         )
     )
+    worker_auth = auth_status(user_id, account_key)
+    previous_limit = snapshot is not None and _previous_catalog_limit(
+        user_id, account_key, current_account_ref, saved_state, worker_auth
+    )
     if not cookie_value:
         sync_status = "unconfigured"
     elif not current_account_ref:
         sync_status = "cookie_invalid"
-    elif state_matches and saved_state["code"] in PERSISTED_SYNC_CODES:
+    elif state_matches and not previous_limit and saved_state["code"] in PERSISTED_SYNC_CODES:
         sync_status = saved_state["code"]
     elif snapshot is not None:
         sync_status = "verified"
@@ -1458,7 +1477,6 @@ def status(
     else:
         sync_status = "unconfigured"
 
-    worker_auth = auth_status(user_id, account_key)
     if not cookie_value and not worker_auth["needs_human"]:
         worker_auth = dict(worker_auth)
         worker_auth["phase"] = "UNCONFIGURED"
@@ -1524,6 +1542,7 @@ def status(
     return {
         "running": running,
         "connected": snapshot is not None and sync_status == "verified",
+        "previous_catalog_limit_at": saved_state["checked_at"] if previous_limit else "",
         "sync_status": sync_status,
         "cookie_status": cookie_status,
         "cookies_set": bool(cookie_value),

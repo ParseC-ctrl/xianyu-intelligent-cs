@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-intelligent-cs";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261215-01";
+  const ASSET_VERSION = "20261215-02";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -1892,7 +1892,7 @@
     $("#catalogLimitHint").hidden = enabled;
     text("#customerCatalogSync", enabled ? "增量同步全部店铺" : "同步商品列表");
     text("#catalogFullHint", enabled ? "会逐件重查所有店铺的在售商品，日常更新请使用增量同步。" : "核对全店在售列表，分批重查详情。每批最多 3 件，需手动继续。");
-    text("#catalogListHint", enabled ? catalog.setupError || "闲管家 · 手动同步。首次逐件读取详情以确认店铺，之后只核对变化。切换店铺仅筛选本地资料，不切换客服账号。" : "默认只更新列表，最多查看前 3 页。查看商品使用本地缓存，需要详情时请点击“刷新这件商品”。");
+    text("#catalogListHint", enabled ? catalog.setupError || "商品由闲管家手动同步，无需扫码登录客服。首次逐件核对店铺，之后只查变化。切换店铺仅筛选本地资料。" : "默认只更新列表，最多查看前 3 页。查看商品使用本地缓存，需要详情时请点击“刷新这件商品”。");
     $("#customerCatalogSearch").placeholder = enabled ? "搜索标题、货号或商品 ID" : "输入商品标题或货号";
     if (!enabled) { $("#catalogShopTabs").replaceChildren(); return; }
     const shops = [{ id: "", name: "全部店铺" }, ...catalog.shops];
@@ -2066,7 +2066,7 @@
     restoreCustomerCatalogJob(catalog, context);
     if (catalog.syncing || catalog.pauseSaving) return;
     if (catalog.jobId) { await checkCustomerCatalogJob(); return; }
-    if (!catalog.accountIdentity || catalog.error || catalog.setupError) { formMessage("#customerCatalogMessage", catalog.setupError || "当前登录身份尚未确认，请刷新本地资料后重试。"); return; }
+    if (!catalog.accountIdentity || catalog.error || catalog.setupError) { formMessage("#customerCatalogMessage", catalog.setupError || "商品来源尚未确认，请刷新本地资料后重试。"); return; }
     if (catalog.syncing || catalog.pauseSaving || catalog.jobId) return;
     if (resume && catalog.paused !== true) return;
     if (catalog.paused === null) { formMessage("#customerCatalogMessage", "同步状态尚未确认，请刷新本地资料后重试。"); return; }
@@ -3261,7 +3261,7 @@
       },
     };
     if (state.customerServiceOnly) {
-      Object.assign(copy.unconfigured, { description: "使用闲鱼 App 扫码连接。连接后保持暂停，需要在客服工作台手动启动。", hint: "商品变更后，请到商品资料页手动同步。" });
+      Object.assign(copy.unconfigured, { description: "使用闲鱼 App 扫码授权客服收发消息。授权后请到客服工作台手动启动。", hint: "商品变更后，请到商品资料页手动同步。" });
       Object.assign(copy.connected, { title: "闲鱼账号已连接", description: "商品变更后，请到商品资料页手动同步；上架与编辑在闲鱼手机 App 完成。", button: "重新扫码连接", hint: "扫码后保持暂停，需要在客服工作台手动启动。" });
       Object.assign(copy.reauth_required, { description: "当前登录会话已失效，请使用闲鱼 App 重新扫码。扫码后保持暂停，需要在客服工作台手动启动。", hint: "扫码和确认只在闲鱼官方页面完成。" });
       if (/自动恢复/.test(cookie.action)) cookie.action = "重新扫码连接后，在客服工作台手动启动。";
@@ -4507,8 +4507,13 @@
     const shopName = String(account?.name || bot.shop_name || (connected ? "已连接闲鱼店铺" : "未连接店铺"));
     const count = state.products.length || view.productCount;
     const lastSync = bot.last_sync_at || (state.products[0] && state.products[0].updated_at);
-    const statusLabel = view.restricted ? "部分能力受限" : connected ? (state.customerServiceOnly ? (bot.running ? "账号已连接 · 客服运行中" : "账号已连接 · 客服未启动") : (cookieStatus.label || "已验证")) : cookieStatus.label || "需要处理";
-    const statusClass = connected && !view.restricted ? "badge-green" : ["risk_control", "risk_cooldown"].includes(syncStatus) ? "badge-amber" : COOKIE_BLOCKING_CODES.has(syncStatus) || view.restricted ? "badge-red" : "badge-muted";
+    const channel = bot.auth_layers?.websocket?.state;
+    const reconnecting = bot.running && channel === "DEGRADED" && bot.auth_code === "network_error";
+    const channelText = bot.needs_human ? "等待处理登录" : !bot.running ? "客服未启动" : reconnecting ? "消息重连中" :
+      channel === "REGISTERED" ? "消息已连接" : "等待消息连接";
+    const statusLabel = view.restricted ? "部分能力受限" : connected ? (state.customerServiceOnly ? "账号已授权 · " + channelText : (cookieStatus.label || "已验证")) : cookieStatus.label || "需要处理";
+    text("#shopMessageChannel", channelText);
+    const statusClass = reconnecting ? "badge-amber" : connected && !view.restricted ? "badge-green" : ["risk_control", "risk_cooldown"].includes(syncStatus) ? "badge-amber" : COOKIE_BLOCKING_CODES.has(syncStatus) || view.restricted ? "badge-red" : "badge-muted";
     text("#shopAccountValue", shopName);
     text("#shopCookieState", connected ? "已连接" : statusLabel);
     text("#shopProductState", count ? count + " 个商品" : view.catalog === "empty" ? "暂无在售商品" : view.catalog === "blocked" ? "平台限制中" : view.connection === "checking" ? "正在整理" : "等待检测");
@@ -4522,27 +4527,32 @@
     text("#shopLoginRequests", Number.isInteger(login?.total)
       ? login.total + " 次（扫码及初始化 " + (login.total - login.profile) + " 次，账号验证 " + login.profile + " 次）"
       : "暂无记录");
-    text("#shopLastRenewal", renewalTime(renewal.last_success_at) || "暂无成功续期记录");
-    text("#shopNextRenewalLabel", renewalCode !== "ok" && !renewal.paused ? "下次计划重试" : "下次计划续期");
+    text("#shopLastRenewal", renewalTime(renewal.last_success_at) || "暂无刷新记录");
+    text("#shopNextRenewalLabel", reconnecting ? "下次消息重连" : renewalCode !== "ok" && !renewal.paused ? "下次令牌重试" : "下次令牌刷新");
     const nextRenewal = renewalTime(renewal.next_attempt_at);
-    text("#shopNextRenewal", renewal.paused ? "已暂停，无自动续期计划" : nextRenewal ? (Number(renewal.next_attempt_at) * 1000 < Date.now() ? "等待现有调度执行" : nextRenewal) : "等待现有调度安排");
+    text("#shopNextRenewal", renewal.paused ? "已暂停" : nextRenewal ? (Number(renewal.next_attempt_at) * 1000 < Date.now() ? "等待执行" : nextRenewal) : "等待安排");
     text("#shopRenewalFailure", renewalCode === "ok" ? "暂无异常" : renewalErrors[renewalCode] || "认证暂时异常（" + renewalCode + "）");
     const history = $("#shopAuthHistory");
     const records = Array.isArray(bot.auth_history) ? bot.auth_history : [];
-    history.closest("details").hidden = records.length === 0;
+    history.closest("details").hidden = records.length === 0 && !bot.previous_catalog_limit_at;
     history.replaceChildren(...records.slice().reverse().map((record) => {
       const item = document.createElement("li");
       const reason = renewalErrors[record.code] || "等待重试";
-      const label = { renewed: "续期成功", disconnected: "消息连接中断", renewal_failed: "续期重试", auth_required: "授权暂停" }[record.event];
+      const label = { renewed: "消息令牌已刷新", disconnected: "消息连接中断", renewal_failed: "令牌刷新失败", auth_required: "授权暂停" }[record.event];
       item.textContent = [renewalTime(record.at), label, record.code === "ok" ? "" : reason].filter(Boolean).join(" · ");
       return item;
     }));
+    if (bot.previous_catalog_limit_at) {
+      const item = document.createElement("li");
+      item.textContent = formatDate(bot.previous_catalog_limit_at) + " · 旧商品接口曾受限，商品同步已切换到闲管家。";
+      history.append(item);
+    }
     text("#customerDisconnect", currentAccountKey() === "default" ? "断开账号" : "移除店铺");
     const renewalNotice = $("#shopRenewalNotice");
     if (renewalNotice) {
       renewalNotice.hidden = !(renewal.needs_scan || renewal.needs_verification);
       text("#shopRenewalNoticeTitle", renewal.needs_scan ? "需要重新扫码登录" : renewalCode === "risk_control" ? "平台请求受限" : "需要先完成账号验证");
-      text("#shopRenewalNoticeMessage", renewal.needs_scan ? "自动续期已暂停。请点击扫码连接，使用闲鱼 App 重新授权；页面不会自动反复尝试登录。" : renewalCode === "risk_control" ? "平台暂时限制了连接，自动尝试已暂停。" : "请先在闲鱼 App 检查并完成验证，再按需扫码连接。");
+      text("#shopRenewalNoticeMessage", renewal.needs_scan ? "客服登录已过期，请使用闲鱼 App 重新扫码授权。" : renewalCode === "risk_control" ? "平台暂时限制了连接，自动尝试已暂停。" : "请先在闲鱼 App 检查并完成验证，再按需扫码连接。");
     }
 
     $("#shopConnectionBadge").textContent = statusLabel;

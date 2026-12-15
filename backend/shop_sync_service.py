@@ -417,6 +417,8 @@ def _run_shop_sync_owned(
             ensure_job()
         elif replace_cookie and "verify_only" in inspect.signature(sync_func).parameters:
             snapshot = sync_func(normalized, verify_only=True, previous_snapshot=previous_snapshot)
+            from guanjia_catalog import apply_to_verified_login
+            snapshot = apply_to_verified_login(_account_storage(), user_id, account_key, snapshot)
             # The API and consumer are separate processes. Fence both with
             # the same durable cooldown after successful identity validation.
             if os.environ.get("SAAS_TESTING") != "1":

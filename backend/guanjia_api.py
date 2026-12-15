@@ -21,10 +21,16 @@ def target():
     return os.getenv("XIANYU_GUANJIA_TARGET_USERNAME", "").strip()
 
 
-def matches_account(account):
+def target_reference():
     uid = os.getenv("XIANYU_GUANJIA_TARGET_USER_ID", "").strip()
-    return bool(re.fullmatch(r"[0-9]{1,30}", uid) and target()
-                and account["account_ref"] == account_ref({"unb": uid}))
+    if target() and re.fullmatch(r"[0-9]{1,30}", uid):
+        return account_ref({"unb": uid})
+    return ""
+
+
+def matches_account(account):
+    reference = target_reference()
+    return bool(reference and account["account_ref"] == reference)
 
 
 def _credentials():
@@ -32,16 +38,24 @@ def _credentials():
     secret = next((os.environ[k].strip() for k in (
         "XIANYU_GUANJIA_AppSecret", "XIANYU_GUANJIA_APPSECRET", "XIANYU_GUANJIA_APP_SECRET"
     ) if os.getenv(k, "").strip()), "")
-    if not appid or not secret or not target() or not os.getenv("XIANYU_GUANJIA_TARGET_USER_ID"):
+    if not appid or not secret or not target_reference():
         raise ShopSyncError("guanjia_config", "请配置闲管家应用凭据、目标店铺会员名和会员 ID")
     return appid, secret
 
 
-def scope(account):
+def catalog_scope():
+    """Stable across logout, first login and cookie rotations."""
     appid, _ = _credentials()
-    if not matches_account(account):
-        raise ShopSyncError("guanjia_account", "请先切换并验证已配置的客服店铺账号")
-    return hashlib.sha256(json.dumps([appid, target(), account["account_ref"]]).encode()).hexdigest()[:24]
+    return hashlib.sha256(json.dumps([appid, target(), target_reference()]).encode()).hexdigest()[:24]
+
+
+def scope(account):
+    identity = catalog_scope()
+    # The default workspace can build its archive before first QR login.
+    # Never mix it with a different bound seller or an arbitrary empty slot.
+    if not matches_account(account) and (account["account_ref"] or account["account_key"] != "default"):
+        raise ShopSyncError("guanjia_account", "请切换到配置的客服店铺或尚未绑定店铺的默认工作区")
+    return identity
 
 
 ENDPOINTS = {"profile": "user/authorize/list", "listing": "product/list", "detail": "product/detail"}

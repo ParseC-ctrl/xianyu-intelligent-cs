@@ -787,6 +787,7 @@ class XianyuLive:
         self.token_refresh_lock = asyncio.Lock()
         self._token_refresh_generation = 0
         self._reconnect_generation = 0
+        self._socket_failures = 0
         self._startup_jitter_applied = False
         self.token_refresh_task = None
         self.inbound_recovery_task = None
@@ -2462,6 +2463,10 @@ class XianyuLive:
                 except (OSError, RuntimeError) as exc:
                     logger.warning("短期认证状态保存失败 error={}", type(exc).__name__)
 
+            # A concurrent message operation can receive an auth challenge
+            # while the token request is in flight. It takes precedence.
+            if self.token_circuit_open:
+                raise AuthenticationUnavailableError(self.authentication_failure_code)
             data = token_result.get("data") if isinstance(token_result, dict) else None
             new_token = data.get("accessToken") if isinstance(data, dict) else None
             if isinstance(new_token, str) and new_token:
@@ -2507,13 +2512,16 @@ class XianyuLive:
                     random.uniform(0.0, float(self.token_startup_jitter_seconds))
                 )
 
-        if self.current_token and time.time() < self.next_token_refresh_at:
+        # A transient failure may keep a registered connection alive. Its
+        # retry deadline is not a validity extension for a fresh handshake.
+        if self.current_token and not self.token_consecutive_failures and time.time() < self.next_token_refresh_at:
             return self.current_token
+        self.current_token = None
 
         while True:
             token = await self.refresh_token()
-            if token or self.current_token:
-                return token or self.current_token
+            if token:
+                return token
             retry_delay = max(0.0, self.next_token_refresh_at - time.time())
             await asyncio.sleep(max(retry_delay, 0.05))
 
@@ -2537,7 +2545,14 @@ class XianyuLive:
                 new_token = await self.refresh_token()
             except AuthenticationUnavailableError:
                 return
+            if not self._has_live_websocket():
+                return
             if new_token and self._token_refresh_generation != previous_generation:
+                # Keep an established customer chat alive. The next real
+                # handshake picks up the latest in-memory token and cookies.
+                if self.customer_service_only:
+                    logger.info("消息令牌已更新，保留当前客服连接")
+                    continue
                 if await self._request_controlled_reconnect(
                     self._token_refresh_generation
                 ):
@@ -5242,6 +5257,14 @@ class XianyuLive:
                 await asyncio.sleep(1)
             except Exception as e:
                 logger.error("心跳循环出错: {}", type(e).__name__)
+                # A failed write need not unblock the reader. Wake the
+                # existing reconnect loop instead of losing the heartbeat.
+                if self.ws is ws:
+                    self.connection_ready.clear()
+                    try:
+                        await ws.close()
+                    except Exception as exc:
+                        logger.warning("心跳异常关闭连接失败 error={}", type(exc).__name__)
                 break
 
     async def handle_heartbeat_response(self, message_data):
@@ -5462,9 +5485,18 @@ class XianyuLive:
                 self._schedule_inbound_chat(event.chat_id)
         return inbound_events
 
+    def _socket_retry_delay(self, connected_at):
+        # A successful handshake followed by an immediate close must not
+        # reset backoff. Reset only after a stable heartbeat window.
+        if connected_at is not None and time.monotonic() - connected_at >= self.heartbeat_timeout:
+            self._socket_failures = 0
+        self._socket_failures += 1
+        return min(120, 5 * 2 ** min(self._socket_failures - 1, 5))
+
     async def main(self):
         while True:
             fatal_auth_error = None
+            connected_at = None
             try:
                 # Token 与最新内存 Cookie 必须先准备好，再发起 WebSocket 握手。
                 self.connection_restart_flag = False
@@ -5480,6 +5512,7 @@ class XianyuLive:
                     session="VALID",
                     mtop_token="VALID",
                     websocket="CONNECTING",
+                    next_retry_at=self.next_token_refresh_at,
                     failure_code="ok",
                     failure_class="NONE",
                     needs_human=False,
@@ -5488,6 +5521,7 @@ class XianyuLive:
                 async with websockets.connect(self.base_url, extra_headers=headers) as websocket:
                     self.ws = websocket
                     await self.init(websocket)
+                    connected_at = time.monotonic()
                     if self.manual_outbox_task is None or self.manual_outbox_task.done():
                         self.manual_outbox_task = asyncio.create_task(
                             self._manual_outbox_loop()
@@ -5578,7 +5612,11 @@ class XianyuLive:
                     self.heartbeat_task = None
 
                 if self.token_refresh_task:
-                    self.token_refresh_task.cancel()
+                    # Cancelling to_thread would discard the response while
+                    # the request keeps running, including a possible auth stop.
+                    # The loop exits after that request when the socket is gone.
+                    if not self.token_refresh_lock.locked() or asyncio.current_task().cancelling():
+                        self.token_refresh_task.cancel()
                     try:
                         await self.token_refresh_task
                     except asyncio.CancelledError:
@@ -5626,16 +5664,19 @@ class XianyuLive:
                         needs_human=False,
                     )
                     logger.info("主动重启连接，立即重连...")
-                else:
-                    if not asyncio.current_task().cancelling():
-                        self._set_auth_state(
-                            phase="DEGRADED", websocket="DEGRADED",
-                            failure_code="network_error", failure_class="TRANSIENT",
-                            failure_count=max(1, self.token_consecutive_failures),
-                            needs_human=False, event="disconnected",
-                        )
-                    logger.info("等待5秒后重连...")
-                    await asyncio.sleep(5)
+                elif not asyncio.current_task().cancelling():
+                    delay = self._socket_retry_delay(connected_at)
+                    if self.token_consecutive_failures:
+                        delay = max(delay, self.next_token_refresh_at - time.time())
+                    self._set_auth_state(
+                        phase="DEGRADED", websocket="DEGRADED",
+                        failure_code="network_error", failure_class="TRANSIENT",
+                        failure_count=self._socket_failures,
+                        next_retry_at=time.time() + delay,
+                        needs_human=False, event="disconnected",
+                    )
+                    logger.info("消息连接中断，等待{}秒后重连", delay)
+                    await asyncio.sleep(delay)
 
 
 

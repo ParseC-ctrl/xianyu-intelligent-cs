@@ -29,6 +29,7 @@ PAGE_SIZE = 20
 MAX_ITEMS = 100
 MAX_PAGES = 5
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+RISK_COOLDOWN_SECONDS = 600
 REQUEST_TIMEOUT = max(3, min(int(os.environ.get("SAAS_SHOP_SYNC_REQUEST_TIMEOUT_SECONDS", "8")), 15))
 REQUEST_INTERVAL = max(0.2, min(float(os.environ.get("SAAS_SHOP_SYNC_REQUEST_INTERVAL_SECONDS", "0.5")), 5.0))
 SYNC_MAX_SECONDS = max(15, min(int(os.environ.get("SAAS_SHOP_SYNC_MAX_SECONDS", "55")), 65))
@@ -779,7 +780,7 @@ def check_sync_circuit() -> None:
 
 
 def _trip_circuit() -> None:
-    _atomic_json(CIRCUIT_PATH, {"until": time.time() + 600})
+    _atomic_json(CIRCUIT_PATH, {"until": time.time() + RISK_COOLDOWN_SECONDS})
 
 
 def _failure_code_from_text(value: str) -> str:

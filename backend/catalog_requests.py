@@ -6,7 +6,7 @@ import math
 import time
 from datetime import datetime, timezone
 
-from shop_sync import ShopSyncError, _circuit_until
+from shop_sync import REQUEST_TIMEOUT, RISK_COOLDOWN_SECONDS, ShopSyncError, _circuit_until
 
 HISTORY_FILE = "catalog_request_window.json"
 GUANJIA_HISTORY = "guanjia_request_window.json"
@@ -33,6 +33,28 @@ def _events(raw, reference, now):
         if stamp > now - WINDOWS[-1] * 60:
             events.append((stamp, kind))
     return events
+
+
+def historical_product_limit(raw, reference, checked_at):
+    """Correlate the old account-scoped audit even after the rolling window expired."""
+    now = time.time()
+    try:
+        checked = datetime.fromisoformat(checked_at)
+        if checked.tzinfo is None:
+            return False
+        end = checked.timestamp()
+        events = _events(raw, reference, end)
+        if not events:
+            return False
+        sent, kind = events[-1]
+        # The old result time was truncated to whole seconds. A profile/login
+        # check, unrelated request or still active cooldown is never excused.
+        return (kind in ("detail", "listing") and 0 < sent
+                and -1 < end - sent <= REQUEST_TIMEOUT
+                and now >= max(end, sent) + RISK_COOLDOWN_SECONDS
+                and now >= _circuit_until())
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
 
 
 def window_counts(events, now):

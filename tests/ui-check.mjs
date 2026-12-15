@@ -5710,7 +5710,10 @@ async function checkCustomerAccounts(browser, baseUrl) {
   fixtures.shopAccounts = [{ ...saved.shopAccounts[0], running: true }];
   fixtures.accountData = {};
   fixtures.bot = { ...saved.bot, running: true, login_requests: { total: 8, profile: 1, poll: 5 },
-    auth_history: [{ event: "renewal_failed", code: "response_invalid", at: 123 }] };
+    auth_history: [{ event: "renewal_failed", code: "response_invalid", at: 123 }],
+    auth_code: "network_error", auth_layers: { websocket: { state: "DEGRADED" } },
+    auth_renewal: { failure_code: "network_error", next_attempt_at: 456 },
+    previous_catalog_limit_at: "2026-01-01T09:00:00+0800" };
   fixtures.apiRequests = [];
   const { page, evidence } = await desktopContractPage(browser, baseUrl);
   try {
@@ -5786,6 +5789,10 @@ async function checkCustomerAccounts(browser, baseUrl) {
     await page.locator("#shopAuthHistory").waitFor({ state: "attached" });
     assert.match(await page.locator("#shopLoginRequests").textContent(), /8 次.*账号验证 1 次/);
     assert.match(await page.locator("#shopAuthHistory").textContent(), /暂未确认登录状态/);
+    assert.match(await page.locator("#shopAuthHistory").textContent(), /旧商品接口曾受限/);
+    assert.equal(await page.locator("#shopMessageChannel").textContent(), "消息重连中");
+    assert.equal(await page.locator("#shopNextRenewalLabel").textContent(), "下次消息重连");
+    assert.equal(await page.locator("#shopRenewalNotice").isVisible(), false);
     await page.fill("#shopAccountPanelNameInput", "模拟二店");
     const qrStarted = page.waitForResponse((r) => r.url().endsWith("/api/bot/login/start"));
     await page.locator("#addShopAccountPanelForm button[type=submit]").click();

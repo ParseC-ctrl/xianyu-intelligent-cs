@@ -223,6 +223,36 @@ def _enrich(db, storage, user_id, account, records, previous, check, progress, s
         check()
 
 
+def customer_snapshot(saved):
+    """Only the configured seller's active listings may enter the AI context."""
+    target = api.target()
+    rows = [p for p in items(saved["records"]) if p["shop"] == target]
+    active = [p for p in rows if p["status"] == "在售"]
+    snapshot = {"version": 1, "source": "guanjia", "account_ref": api.target_reference(),
+                "synced_at": saved["synced_at"], "list_synced_at": saved["list_synced_at"],
+                "nickname": saved["shops"][target]["name"], "active_only": True, "truncated": False,
+                "products": active, "product_count": len(active), "catalog_sync": saved["catalog_sync"],
+                "inactive_item_ids": [p["id"] for p in rows if p["status"] != "在售"]}
+    if len(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()) > 16 * 1024 * 1024:
+        raise ShopSyncError("guanjia_storage", "客服商品资料超出本地快照上限，已保留原有数据")
+    return snapshot
+
+
+def apply_to_verified_login(storage, user_id, key, snapshot):
+    """Project an existing local archive only after the platform confirmed the seller."""
+    if not api.enabled() or not api.matches_account(snapshot):
+        return snapshot
+    try:
+        saved = read(storage, user_id, key, api.catalog_scope())
+        if not saved:
+            return snapshot
+        local = customer_snapshot(saved)
+    except (ShopSyncError, KeyError, TypeError, ValueError, OSError):
+        # Login remains available when the catalog needs attention.
+        return snapshot
+    return {**snapshot, **local, "nickname": snapshot["nickname"]}
+
+
 def run(db, storage, user_id, account, payload, job_id, ensure):
     key = str(account["account_key"])
     scope = api.scope(account)
@@ -318,19 +348,15 @@ def run(db, storage, user_id, account, payload, job_id, ensure):
                    "target_count": len(active)}
         saved = {**base, "shops": shops, "shops_until": until, "records": records, "catalog_sync": receipt,
                  "synced_at": stamp, "list_synced_at": previous.get("list_synced_at", "") if selected else stamp}
-        snapshot = {"version": 1, "source": "guanjia", "account_ref": account["account_ref"],
-                    "synced_at": stamp, "list_synced_at": saved["list_synced_at"],
-                    "nickname": shops[api.target()]["name"], "active_only": True, "truncated": False,
-                    "products": active, "product_count": len(active), "catalog_sync": receipt,
-                    "inactive_item_ids": [p["id"] for p in target_items if p["status"] != "在售"]}
+        # An archive alone must never establish a login. The first successful
+        # verification will project these same records without any API scan.
+        snapshot = customer_snapshot(saved) if api.matches_account(account) and account["last_verified_at"] else None
         report_progress(progress, "saving", total=1)
         check()
-        # Publish only after *every* page and requested detail has been checked.
-        if len(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()) > 16 * 1024 * 1024:
-            raise ShopSyncError("guanjia_storage", "客服商品资料超出本地快照上限，已保留原有数据")
         save(ARCHIVE, saved)
         try:
-            save(SNAPSHOT_NAME, snapshot)
+            if snapshot is not None:
+                save(SNAPSHOT_NAME, snapshot)
         except (OSError, AccountStorageError):
             save(ARCHIVE, previous)
             raise ShopSyncError("guanjia_storage", "客服商品快照保存失败，已保留原有数据") from None

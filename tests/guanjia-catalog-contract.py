@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
@@ -153,9 +155,27 @@ def main():
             assert len(calls) == sum(counts) == progress["requests"]["total"]
             return view()
 
-        assert view().get("setup_error") and post().status_code >= 400
-        app.db.update_shop_account(1, account_id=account["id"], account_ref=app.account_ref({"unb": "900001"}))
-        app.write_secret(1, "cookies.txt", "unb=900001; _m_h5_tk=fixture_tail", "default")
+        initial = view()
+        assert initial["account_identity"] and not initial.get("setup_error")
+        assert not app.read_secret(1, "cookies.txt", "default")
+        first = sync((1, 2, 150))
+        assert len(first["products"]) == 150
+        assert not app.read_secret(1, "shop_snapshot.json", "default")
+        assert not app.read_secret(1, "auth_status.json", "default")
+        assert not client.get("/api/bot/status").json()["connected"]
+        assert not app.db.get_shop_account(1, account_key="default")["account_ref"]
+        calls.clear()
+        ref = app.account_ref({"unb": "900001"})
+
+        def verify(candidate, *, verify_only, previous_snapshot):
+            assert verify_only and previous_snapshot is None
+            return {"version": 1, "account_ref": ref, "nickname": "store0", "products": [],
+                    "verification_requests": {"profile": 1}}
+
+        with patch.object(app, "sync_shop", verify):
+            app._run_shop_sync_inner(1, "unb=900001; _m_h5_tk=fixture_tail", True, account=account)
+        assert not calls and len(app.load_verified_snapshot(1, "default")["products"]) == 50
+        assert view()["account_identity"] == initial["account_identity"]
         assert view()["settings"]["manual_only"] and not calls
         app._catalog_schedule_once()
         assert not worker.run_once()
@@ -166,7 +186,64 @@ def main():
             assert exc.code == "guanjia_only"
         assert client.put(url + "/settings", json={"enabled": True, "interval_hours": 24},
                           headers=headers).status_code == 409
-        result = sync((1, 2, 150))
+        # Simulate a verified login followed by one old product request
+        # before switching providers. Reads must not mutate auth or start a job.
+        account = app.db.get_shop_account(1, account_key="default")
+        app._sync_account_state(1, "risk_control", account=account)
+        app._clear_auth_status(1, "default")
+        stamp = time.time() - 8100
+
+        def record(at=stamp, seller=ref, kind="detail", code="risk_control"):
+            checked = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+            shop_sync.save_sync_state(1, code, checked_at=checked, account_ref_value=ref)
+            app.write_secret(1, "catalog_request_window.json", json.dumps(
+                {"version": 1, "seller": seller, "events": [[at, kind]]}), "default")
+
+        def status():
+            response = client.get("/api/bot/status")
+            assert response.status_code == 200
+            return response.json()
+
+        for opts in ({"at": time.time()}, {"at": time.time()-300}, {"seller": "other"}, {"kind": "profile"}, {"code": "verification_required"}):
+            record(**opts)
+            current = status()
+            assert not current["connected"] and current["auth_renewal"]["needs_verification"]
+        record()
+        with patch("catalog_requests._circuit_until", return_value=time.time()+60):
+            assert not status()["connected"]
+        with patch.dict(os.environ, {"XIANYU_GUANJIA_TARGET_USER_ID": "900002"}):
+            assert not status()["connected"]
+        for code in ("risk_control", "verification_required", "session_expired"):
+            app.write_secret(1, "auth_status.json", json.dumps({"code": code, "needs_human": True}), "default")
+            current = status()
+            assert not current["connected"] and current["auth_renewal"]["failure_code"] == code
+        assert len(sync((0, 2, 0))["products"]) == 150
+        assert status()["auth_renewal"]["needs_scan"] and not status()["connected"]
+        calls.clear()
+        app._clear_auth_status(1, "default")
+        current = status()
+        assert current["previous_catalog_limit_at"] and current["connected"]
+        assert current["account"]["status"] == "ready" and not current["account"]["last_error_code"]
+        assert current["auth_renewal"]["failure_code"] == "ok" and not current["auth_renewal"]["last_success_at"]
+        assert not current["running"] and not calls
+        assert shop_sync.load_sync_state(1)["code"] == "risk_control"
+        saved = app.db.get_shop_account(1, account_key="default")
+        assert saved["last_error_code"] == "risk_control"
+        assert app._shop_account_payload(saved, 1)["status"] == "ready"
+        alerts = app._attention_payload(app.db.get_user_by_id(1), saved)["_items"]
+        assert not any(a["kind"] == "shop_account" and a["error_code"] == "risk_control" for a in alerts)
+        app.write_secret(1, "auth_status.json", json.dumps({
+            "version": 2, "phase": "DEGRADED", "session": {"state": "VALID"}, "updated_at": time.time(),
+            "code": "network_error", "failure_class": "TRANSIENT", "next_retry_at": time.time()+5}), "default")
+        assert status()["auth_renewal"]["failure_code"] == "network_error"
+        app.db.set_worker_desired(1, True, mode="rules_ai", account_id=account["id"])
+        with patch.object(app, "_stop_account_worker_locked") as stop:
+            app._catalog_runtime_protection_once()
+            stop.assert_not_called()
+        app.db.set_worker_desired(1, False, account_id=account["id"])
+        app._clear_auth_status(1, "default")
+        result = sync((0, 2, 0))
+        assert status()["connected"] and status()["previous_catalog_limit_at"]
         assert len(result["shops"]) == 3 and len(result["products"]) == 150
         assert [s["id"] for s in result["shops"] if s["customer_service"]] == ["store0"]
         assert result["products"][0]["product_id"] == str(START)
@@ -239,6 +316,12 @@ def main():
             assert view()["setup_error"] and post().status_code >= 400
         with patch.dict(os.environ, {"XIANYU_GUANJIA_TARGET_USER_ID": "900002"}):
             assert view()["products"] == [] and post().status_code >= 400
+        # An explicit disconnect removes chat credentials only. Rebuilding
+        # the archive must not forge a session or unpause the worker.
+        assert client.delete("/api/bot/accounts/default", headers=headers).status_code == 200
+        assert not status()["connected"] and not app.read_secret(1, "cookies.txt", "default")
+        assert sync((0, 2, 0))["products"] and not status()["connected"]
+        assert not app.read_secret(1, "shop_snapshot.json", "default")
     temp.cleanup()
     print("Guanjia catalog contract passed")
 

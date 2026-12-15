@@ -504,6 +504,126 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         second_ws.close.assert_awaited_once()
         self.assertEqual(self.api.token_calls, 2)
 
+    async def test_customer_refresh_preserves_registered_socket_and_reuses_latest_token(self):
+        agent = self.agent
+        agent.customer_service_only = True
+        agent.ws = AsyncMock()
+        agent.connection_ready.set()
+        agent.current_token = "old"
+        task = asyncio.create_task(agent.token_refresh_loop())
+        try:
+            async def wait_for_refresh():
+                while agent.current_token == "old":
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(wait_for_refresh(), timeout=2)
+            self.assertFalse(task.done())
+            agent.ws.close.assert_not_awaited()
+            self.assertTrue(agent.connection_ready.is_set())
+            self.assertEqual(agent.auth_state_store.read()["websocket"]["state"], "REGISTERED")
+            self.assertEqual(await agent._ensure_startup_token(), "test-token")
+            self.assertEqual(self.api.token_calls, 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_active_auth_challenge_wins_over_concurrent_token_success(self):
+        started = threading.Event()
+        release = threading.Event()
+        def refresh(_device_id):
+            started.set()
+            release.wait(2)
+            return self.api.token_result
+
+        self.api.get_token = refresh
+        task = asyncio.create_task(self.agent.refresh_token())
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            await self.agent._stop_for_auth_failure("verification_required")
+        finally:
+            release.set()
+        with self.assertRaises(AuthenticationUnavailableError):
+            await task
+        self.assertEqual(self.agent.auth_state_store.read()["code"], "verification_required")
+        self.assertIsNone(self.agent.current_token)
+
+    async def test_failed_refresh_does_not_extend_old_token_for_next_handshake(self):
+        agent = self.agent
+        agent.current_token = "stale"
+        agent.token_consecutive_failures = 1
+        agent.next_token_refresh_at = time.time() + 60
+        waited = []
+
+        async def retry_after(delay):
+            waited.append(delay)
+            agent.next_token_refresh_at = 0
+
+        with patch("main.asyncio.sleep", side_effect=retry_after):
+            self.assertEqual(await agent._ensure_startup_token(), "test-token")
+        self.assertEqual(len(waited), 1)
+        self.assertGreater(waited[0], 55)
+        self.assertEqual(self.api.token_calls, 1)
+
+    async def test_socket_backoff_resets_only_after_stable_connection(self):
+        agent = self.agent
+        with patch("main.time.monotonic", return_value=2000):
+            self.assertEqual([agent._socket_retry_delay(1999) for _ in range(7)], [5, 10, 20, 40, 80, 120, 120])
+            self.assertEqual(agent._socket_retry_delay(2000 - agent.heartbeat_timeout), 5)
+
+    async def test_heartbeat_write_failure_closes_broken_socket(self):
+        agent = self.agent
+        agent.ws = AsyncMock()
+        agent.connection_ready.set()
+        agent.ws.send.side_effect = ConnectionError()
+        await asyncio.wait_for(agent.heartbeat_loop(agent.ws), timeout=1)
+        self.assertFalse(agent.connection_ready.is_set())
+        agent.ws.close.assert_awaited_once()
+
+    async def test_reconnect_during_refresh_does_not_lose_protected_response(self):
+        agent = self.agent
+        agent.customer_service_only = True
+        agent.websocket_registration_wait_seconds = 0
+        agent.current_token = "old"
+        agent.next_token_refresh_at = time.time() + 60
+        started = threading.Event()
+        release = threading.Event()
+
+        def expire(_device_id):
+            started.set()
+            release.wait(2)
+            raise XianyuAuthenticationError("session_expired")
+
+        self.api.get_token = expire
+        ws = AsyncMock()
+        async def disconnect():
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            raise StopAsyncIteration
+        ws.__aiter__.side_effect = lambda: ws
+        ws.__anext__.side_effect = disconnect
+        connection = MagicMock()
+        connection.__aenter__.return_value = ws
+        original_init = agent.init
+        async def init(socket):
+            await original_init(socket)
+            agent.next_token_refresh_at = 0
+        agent.init = init
+        with patch("main.websockets.connect", return_value=connection) as connect:
+            task = asyncio.create_task(agent.main())
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                async def wait_for_disconnect():
+                    while agent.ws is not None:
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait_for_disconnect(), timeout=1)
+                release.set()
+                with self.assertRaises(AuthenticationUnavailableError):
+                    await asyncio.wait_for(task, timeout=1)
+                self.assertEqual(agent.auth_state_store.read()["code"], "session_expired")
+                connect.assert_called_once()
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_initial_token_and_rotated_cookie_precede_websocket_handshake(self):
         order = []
 

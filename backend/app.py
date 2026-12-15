@@ -1817,11 +1817,22 @@ def _raise_ai_error(error: AIServiceError):
     raise HTTPException(status, detail=detail) from error
 
 
+def _connection_error(user_id, account, status=None):
+    """Use the same local evidence for the account page, worker guard and AI."""
+    code = str(account["last_error_code"] or "")
+    if code == "risk_control" and guanjia_api.enabled() and guanjia_api.matches_account(account):
+        if status is None:
+            status = bot_status(user_id, str(account["account_key"]))
+        if status.get("connected") and status.get("previous_catalog_limit_at"):
+            return ""
+    return code
+
+
 def _require_ai_reply_ready(user, account) -> None:
     if _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0"):
         from catalog_sync import BLOCKING_CODES
-        if str(account["last_error_code"] or "") in BLOCKING_CODES:
-            raise HTTPException(409, "平台连接需要处理，请先确认账号状态并成功同步后再启动客服")
+        if _connection_error(user["id"], account) in BLOCKING_CODES:
+            raise HTTPException(409, "请先在账号连接页处理闲鱼登录或验证问题，再启动客服")
     scope = _ai_scope(user, account)
     connection = ai_service.effective_connection(*scope)
     if connection.get("connection_status") != "verified" or not ai_service.is_configured(*scope):
@@ -1856,6 +1867,8 @@ def _shop_account_payload(row, user_id: int | None = None):
     status = str(row["status"] or "unconfigured")
     last_error_code = str(row["last_error_code"] or "")
     if user_id is not None:
+        if last_error_code == "risk_control" and not _connection_error(user_id, row):
+            status, last_error_code = "ready", ""
         auth_state = _read_auth_status(user_id, str(row["account_key"]))
         if auth_state["needs_human"]:
             status = "degraded" if auth_state["code"] in {"risk_control", "verification_required"} else "expired"
@@ -4147,6 +4160,8 @@ def get_bot_status(
         "last_verified_at": account["last_verified_at"],
         "last_sync_at": account["last_sync_at"],
     }
+    if result["account"]["last_error_code"] == "risk_control" and not _connection_error(user["id"], account, result):
+        result["account"].update(status="ready", last_error_code="")
     result["desired_running"] = bool(runtime and runtime["desired_state"] == "running")
     result["runtime_state"] = str(runtime["state"]) if runtime else "stopped"
     auth_state = _read_auth_status(user["id"], account_key)
@@ -4518,7 +4533,8 @@ def _attention_payload(user, account) -> dict:
     account_key = str(account["account_key"])
     include_jobs = has_permission(user, "records.read") or has_permission(user, "runtime.logs")
     raw_items = []
-    status_attention = bot_status(user_id, account_key).get("attention")
+    connection = bot_status(user_id, account_key)
+    status_attention = connection.get("attention")
     if isinstance(status_attention, list):
         raw_items.extend(status_attention)
     raw_items.extend(
@@ -4532,6 +4548,9 @@ def _attention_payload(user, account) -> dict:
     seen = set()
     for raw in raw_items:
         if not isinstance(raw, dict):
+            continue
+        if (raw.get("kind") == "shop_account" and raw.get("error_code") == "risk_control"
+                and connection.get("previous_catalog_limit_at") and connection.get("connected")):
             continue
         item = _attention_display(raw)
         identity = {
@@ -6800,7 +6819,7 @@ def _internal_ai_account(request: Request):
         raise HTTPException(403, "店铺账号不可用")
     if _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0"):
         from catalog_sync import BLOCKING_CODES
-        if str(account["last_error_code"] or "") in BLOCKING_CODES:
+        if _connection_error(user["id"], account) in BLOCKING_CODES:
             raise HTTPException(409, detail={"code": "automation_disabled", "message": "商品同步检测到平台连接异常，客服已暂停"})
     return user, account, token_account_key
 
@@ -7805,14 +7824,14 @@ def _catalog_runtime_protection_once():
             continue
         uid = int(runtime["user_id"])
         account = db.get_shop_account(uid, account_id=int(runtime["account_id"]))
-        if account is None or str(account["last_error_code"] or "") not in BLOCKING_CODES:
+        if account is None or _connection_error(uid, account) not in BLOCKING_CODES:
             continue
         lease, owner = _acquire_account_lease("worker-control", {"id": uid}, account, lease_seconds=45,
             busy_message="客服状态正在变更", unavailable_message="客服保护暂时不可用")
         try:
             _ensure_account_lease(lease)
             account = db.get_shop_account(uid, account_id=account["id"])
-            if account is None or str(account["last_error_code"] or "") not in BLOCKING_CODES:
+            if account is None or _connection_error(uid, account) not in BLOCKING_CODES:
                 continue
             db.set_worker_auto_resume(uid, account["id"], 0)
             db.set_worker_desired(uid, False, mode=str(runtime["mode"] or "rules_ai"), account_id=account["id"])
