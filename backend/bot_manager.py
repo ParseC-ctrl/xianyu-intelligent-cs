@@ -894,7 +894,7 @@ def _env_for(
     normalized_account_key = _account_key(account_key)
     account_path = ensure_dir(user_id, normalized_account_key)
     automation_settings = _automation_settings(user_id, normalized_account_key)
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("XIANYU_GUANJIA_")}
     for protected in (
         "SAAS_AI_MASTER_KEY",
         "SAAS_PLATFORM_AI_KEY",

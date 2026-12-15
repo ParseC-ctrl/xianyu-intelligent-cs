@@ -8,6 +8,9 @@ backend/.venv
 worker/.venv
 worker/runtime-data
 **/catalog_request_window.json
+**/guanjia_request_window.json
+**/guanjia_catalog.json
+**/guanjia_pending.json
 .local
 data
 test-results

@@ -50,6 +50,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-DockerDesktop.ps
 
 首次初始化不扫码、不同步闲鱼商品、不调用模型，也不启动闲鱼客服。先登录工作台，检查知识库、模型连接和商品资料；由用户自己扫码及明确启动客服。Docker Desktop 部署固定关闭客服进程自动恢复，容器重启后如需运行客服，应在工作台手动启动。
 
+## 闲管家多店铺商品同步
+
+保留 Windows 运行目录原有的 `config/customer.env` 和主密钥，在同一文件中配置以下字段。仅使用自研应用当前生效的凭据，目标店铺填写闲鱼会员名和数字会员 ID，昵称和管家商品 ID 均不适用。下列空值只用于说明字段名。
+
+```dotenv
+XIANYU_GUANJIA_APPID=
+XIANYU_GUANJIA_AppSecret=
+XIANYU_GUANJIA_TARGET_USERNAME=
+XIANYU_GUANJIA_TARGET_USER_ID=
+```
+
+该文件只留在本地，Git 更新不会传输它。改完配置后重建并启动服务。管理员选择与目标会员 ID 一致的已验证账号，在“商品资料”点击“增量同步全部店铺”。首次建档按管家商品读取详情，后续复用已保存的归属和资料。只有目标店铺在售商品供客服使用。店铺授权到期或凭据异常时，请先检查授权再手动重试。商品同步不会切换到原闲鱼商品接口。
+
 ## 日常启动、更新和停止
 
 在运行副本目录执行：

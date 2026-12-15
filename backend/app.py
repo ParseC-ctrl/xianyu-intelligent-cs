@@ -119,6 +119,8 @@ from shop_sync import (
     sync_status_payload,
 )
 from shop_sync_service import ShopConnectionCoordinator, ShopSyncPersistenceError, run_shop_sync_inner
+import guanjia_api
+import guanjia_catalog
 from catalog_requests import HISTORY_FILE, traffic_snapshot
 from version import RELEASE_CHANNEL, local_release_notes, version_payload
 from update_api import UpdateAPI
@@ -2332,6 +2334,8 @@ def _start_account_worker_locked(
     allow_unconfigured: bool = False,
 ) -> str:
     """Start one account while its worker-control lease is held."""
+    if guanjia_api.enabled() and not guanjia_api.matches_account(account):
+        raise HTTPException(409, "只有配置的客服店铺可以启动客服，请核对店铺会员 ID")
     user_id = int(user["id"])
     account_key = str(account["account_key"])
     if maintenance_active():
@@ -2779,7 +2783,7 @@ def _run_shop_sync_inner(
     qr_counts=None,
     connection_lease=None,
 ) -> dict:
-    def persist_verified_state(uid, code, snapshot, account=None):
+    def persist_verified_state(uid, code, snapshot=None, account=None):
         _sync_account_state(uid, code, snapshot, account=account)
         # The candidate Cookie has been verified and committed, and the old
         # worker paused. Clearing its stale failure must not depend on starting AI.
@@ -3051,7 +3055,7 @@ def _catalog_account_identity(user_id, account_key):
 
 
 def _catalog_settings(user_id, account_key):
-    if _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0"):
+    if guanjia_api.enabled() or _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0"):
         return {"enabled": False, "interval_hours": 24, "last_enqueued_at": None, "manual_only": True}
     raw = read_secret(user_id, "catalog_sync_settings.json", account_key)
     if not raw:
@@ -3079,6 +3083,34 @@ def _catalog_paused(user_id, account_key):
         return True
 
 
+def _guanjia_scope(user_id, account):
+    if not is_platform_admin(db.get_user_by_id(user_id)):
+        raise ShopSyncError("guanjia_access", "仅管理员可以访问多店铺商品资料")
+    return guanjia_api.scope(account)
+
+
+def _enqueue_guanjia(user_id, account, item_ids, refresh_all, continue_batch):
+    scope = _guanjia_scope(user_id, account)
+    if item_ids is not None:
+        from catalog_sync import validate_item_ids
+        validate_item_ids(item_ids)
+        saved = guanjia_catalog.read(AccountStorage(), user_id, account["account_key"], scope)
+        guanjia_catalog.selected_ids(saved.get("records", {}), item_ids)
+    with db._lock:
+        pending = db.con.execute("""SELECT * FROM jobs WHERE user_id=? AND account_id=?
+            AND kind='shop_sync' AND status IN ('queued','retry','running') ORDER BY id DESC LIMIT 1""",
+            (user_id, account["id"])).fetchone()
+    payload = {"provider": "guanjia", "replace_cookie": False, "include_details": True,
+               "cookie_fingerprint": scope, "account_generation": int(account["generation"] or 0),
+               "item_ids": item_ids, "refresh_all": refresh_all, "continue_batch": continue_batch}
+    if pending:
+        if json.loads(pending["payload_json"]) == payload:
+            return pending
+        raise HTTPException(409, "已有商品任务，请等待完成后再操作")
+    return db.enqueue_job(user_id, "shop_sync", f"guanjia:{time.time_ns()}",
+                          account_id=account["id"], payload=payload, max_attempts=1)
+
+
 def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, continue_batch=False):
     if (not isinstance(refresh_all, bool) or not isinstance(continue_batch, bool)
             or sum((refresh_all, continue_batch, item_ids is not None)) > 1):
@@ -3090,6 +3122,8 @@ def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, co
         key = str(account["account_key"])
         if _catalog_paused(user_id, key):
             raise HTTPException(409, "商品同步已暂停，请使用继续同步")
+        if guanjia_api.enabled():
+            return _enqueue_guanjia(user_id, account, item_ids, refresh_all, continue_batch)
         if item_ids is not None:
             if not item_ids or len(item_ids) > 20 or any(not isinstance(i, str) or not re.fullmatch(r"[0-9]{1,30}", i) for i in item_ids):
                 raise HTTPException(400, "请选择有效的商品，最多20件")
@@ -3162,9 +3196,43 @@ def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, co
         _release_account_lease(lease, owner)
 
 
+def _guanjia_view(user, account):
+    uid, _, key = _ai_scope(user, account)
+    result = {"provider": "guanjia", "account_identity": "", "products": [], "shops": [],
+              "settings": _catalog_settings(uid, key), "paused": _catalog_paused(uid, key)}
+    try:
+        scope = _guanjia_scope(uid, account)
+        saved = guanjia_catalog.read(AccountStorage(), uid, key, scope)
+    except ShopSyncError as exc:
+        return {**result, "setup_error": str(exc)}
+    from catalog_requests import GUANJIA_HISTORY
+    try:
+        result["traffic"] = traffic_snapshot(read_secret(uid, GUANJIA_HISTORY, key), scope, guanjia=True)
+    except (TypeError, ValueError, OverflowError):
+        result["setup_error"] = "无法读取闲管家请求统计，请检查本地数据"
+    result.update(account_identity=scope, synced_at=saved.get("synced_at", ""),
+                  list_synced_at=saved.get("list_synced_at", ""), catalog_sync=saved.get("catalog_sync"))
+    store = ai_service.material_store(*_ai_scope(user, account))
+    target = guanjia_api.target()
+    for name, shop in saved.get("shops", {}).items():
+        result["shops"].append({"id": name, "name": shop["name"], "customer_service": name == target})
+    for p in guanjia_catalog.items(saved.get("records", {})):
+        linked = p["shop"] == target and p["status"] == "在售"
+        match = store.resolve_product(p) if linked else {"status": "archive"}
+        record = match.get("record") or {}
+        code = record.get("sku") or (p.get("sku_check") or {}).get("selected_code") or next(iter(p.get("codes") or []), "")
+        result["products"].append({k: p.get(k) for k in ("id", "title", "description", "price", "stock",
+            "shop", "product_id", "status", "updated_at", "detail_synced_at", "detail_sync_status",
+            "image_urls", "sku_check")} | {"knowledge_status": match.get("status", "not_found"),
+            "code": code, "color": record.get("color", "")})
+    return result
+
+
 @app.get("/api/bot/catalog")
 def get_customer_catalog(user=Depends(Auth.current_user), account=Depends(current_shop_account)):
     _require_permission(user, "automation.ai")
+    if guanjia_api.enabled():
+        return _guanjia_view(user, account)
     scope = _ai_scope(user, account)
     snapshot = load_verified_snapshot(user["id"], str(account["account_key"])) or {}
     key = str(account["account_key"])
@@ -3209,7 +3277,8 @@ def get_customer_catalog_progress(job_id: int, user=Depends(Auth.current_user), 
                 or value.get("account_id") != int(account["id"])
                 or value.get("account_generation") != int(account["generation"] or 0)
                 or not value.get("cookie_fingerprint")
-                or value.get("cookie_fingerprint") != _catalog_account_identity(user["id"], str(account["account_key"]))):
+                or value.get("cookie_fingerprint") != (_guanjia_scope(user["id"], account)
+                    if guanjia_api.enabled() else _catalog_account_identity(user["id"], str(account["account_key"])))):
             return empty
         fields = ("version", "job_id", "phase", "status", "total", "completed", "succeeded", "failed",
                   "remaining", "batch_total", "batch_completed", "remaining_after_batch", "current_item_id",
@@ -3222,7 +3291,7 @@ def get_customer_catalog_progress(job_id: int, user=Depends(Auth.current_user), 
         elif row["status"] == "completed" and public.get("status") == "running":
             public.update(status="completed", eta_seconds=0)
         return {"progress": public, "job_status": str(row["status"])}
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, ShopSyncError):
         return empty
 
 
@@ -3269,7 +3338,7 @@ def save_catalog_settings(body: CatalogSettingsIn, user=Depends(Auth.current_use
         raise HTTPException(403, "仅管理员可配置商品定期同步")
     if body.interval_hours not in (6, 12, 24):
         raise HTTPException(400, "同步间隔请选择6、12或24小时")
-    if body.enabled and _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0"):
+    if body.enabled and (guanjia_api.enabled() or _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0")):
         raise HTTPException(409, "当前客服工作台仅支持手动同步商品资料")
     lease, owner = _acquire_account_lease("catalog-enqueue", user, account, lease_seconds=45,
         busy_message="商品同步设置正在保存", unavailable_message="商品同步设置暂时不可用")
@@ -3287,6 +3356,14 @@ def save_catalog_settings(body: CatalogSettingsIn, user=Depends(Auth.current_use
 
 def _async_job_response(job, account):
     summary = _job_summary(job, account)
+    if str(job["idempotency_key"]).startswith("guanjia:"):
+        if job["status"] == "completed":
+            return {"ok": True}
+        if job["status"] == "dead_letter":
+            code = job["last_error_code"] or "sync_error"
+            message = job["last_error"] if code.startswith("guanjia_") else "商品同步失败，请检查本地数据和任务状态"
+            raise HTTPException(503, detail={"code": code, "message": message, "terminal": True,
+                                "job_status": "dead_letter", "job_id": int(job["id"]), "job": summary})
     if job["status"] == "completed":
         user_id = int(job["user_id"])
         snapshot = load_verified_snapshot(user_id, str(account["account_key"]))
@@ -7675,7 +7752,7 @@ _catalog_schedule_stop = threading.Event()
 
 
 def _catalog_schedule_once(now=None):
-    if _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0") or maintenance_active():
+    if guanjia_api.enabled() or _env_true("SAAS_CUSTOMER_SERVICE_ONLY", "0") or maintenance_active():
         return
     from shop_sync import check_sync_circuit, PERSISTED_SYNC_CODES
     try:

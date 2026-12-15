@@ -148,7 +148,7 @@
 
 @font-face {
   font-family: "Whale UI";
-  src: url("/xianyu-intelligent-cs/assets/ui-sans-generated.woff2?v=20261214-02") format("woff2");
+  src: url("/xianyu-intelligent-cs/assets/ui-sans-generated.woff2?v=20261215-01") format("woff2");
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
@@ -4215,6 +4215,15 @@ select { min-height: 34px; padding: 6px 8px; }
 #customerReplySettingsForm .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
 #customerReplySettingsForm .form-actions { flex-wrap: wrap; gap: 12px; }
 
+.catalog-shop-filters:not([hidden]), #catalogShopTabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.catalog-shop-filters { margin: 16px 0; }
+#catalogShopTabs { flex: 1 1 auto; }
+#catalogShopTabs button { white-space: normal; overflow-wrap: anywhere; min-height: 36px; height: auto; }
+#catalogShopTabs button[aria-pressed="true"] { background: var(--amber-soft); border-color: var(--amber); }
+#catalogShopTabs span { font-size: 12px; color: var(--ink-soft); }
+.catalog-shop-filters label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+#catalogStatusFilter { width: auto; min-height: 36px; }
+#catalogProductSource, .customer-catalog-item small { overflow-wrap: anywhere; }
 .customer-catalog-layout { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.2fr); gap: 16px; margin-bottom: 16px; align-items: start; }
 .customer-catalog-list { display: grid; gap: 8px; margin-top: 16px; max-height: 640px; overflow-y: auto; }
 .customer-catalog-item { display: grid; gap: 6px; width: 100%; padding: 14px; text-align: left; border: 1px solid var(--line); border-radius: var(--radius-md); color: var(--ink); background: var(--surface); }

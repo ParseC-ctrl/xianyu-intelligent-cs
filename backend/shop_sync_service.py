@@ -65,7 +65,7 @@ class ShopConnectionCoordinator:
             user_id, account_key, owner, seconds, ignore_sync_cooldown=True,
         )
 
-    def acquire(self, user_id, account_key, owner, seconds, *, ignore_sync_cooldown=False):
+    def acquire(self, user_id, account_key, owner, seconds, *, ignore_sync_cooldown=False, catalog_only=False):
         account = self.db.get_shop_account(user_id, account_key=account_key)
         if account is None or not account["enabled"]:
             raise ShopSyncPersistenceError("店铺账号已停用")
@@ -77,8 +77,8 @@ class ShopConnectionCoordinator:
         }
         result = self.db.reserve_shop_connection(
             lease["key"], owner, lease["sync_key"], lease_seconds=seconds,
-            risk_until=_circuit_until(),
-            ignore_sync_cooldown=ignore_sync_cooldown,
+            risk_until=0 if catalog_only else _circuit_until(),
+            ignore_sync_cooldown=catalog_only or ignore_sync_cooldown,
         )
         if result["code"] != "acquired":
             raise ShopSyncError(result["code"], "店铺连接暂时等待，请稍后再试", result["retry_after"])

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from shop_sync import ShopSyncError, _circuit_until
 
 HISTORY_FILE = "catalog_request_window.json"
+GUANJIA_HISTORY = "guanjia_request_window.json"
 WINDOWS = (1, 5, 30)
 KINDS = ("profile", "listing", "detail")
 # Local safeguards only. These are not claimed platform quotas.
@@ -55,36 +56,39 @@ def detail_wait(events, now):
     return max(0, math.ceil(deadline - now))
 
 
-def traffic_snapshot(raw, reference):
+def traffic_snapshot(raw, reference, *, guanjia=False):
     now = time.time()
     events = _events(raw, reference, now)
-    return {"windows": window_counts(events, now), "detail_wait_seconds": detail_wait(events, now),
+    return {"windows": window_counts(events, now), "detail_wait_seconds": 0 if guanjia else detail_wait(events, now),
             "as_of": datetime.fromtimestamp(now, timezone.utc).isoformat()}
 
 
 class CatalogRequestLog:
     """Reserve at dispatch so failures count even if the snapshot isn't saved."""
 
-    def __init__(self, progress, reference, raw, mode):
+    def __init__(self, progress, reference, raw, mode, *, guanjia=False):
         self.storage = progress.storage
         self.user_id, self.account_key = progress.user_id, progress.account_key
         self.ensure_current, self.requests = progress.ensure_current, progress.requests
         self.reference = reference
         self.context = {"job_id": progress.identity["job_id"], "account_id": progress.identity["account_id"],
                         "mode": mode}
+        self.guanjia = guanjia
+        if guanjia:
+            self.context["provider"] = "guanjia"
         self.events = _events(raw, reference, time.time())
         self.started = time.monotonic()
 
     def send(self, kind):
         now = time.time()
-        if kind == "detail":
+        if kind == "detail" and not self.guanjia:
             wait = detail_wait(self.events, now)
             if wait:
                 raise ShopSyncError("detail_cooldown", "本店详情查询正在本地冷却，请稍后手动继续", wait)
         self.ensure_current()
         self.events = [(t, k) for t, k in self.events if t > now - WINDOWS[-1] * 60]
         self.events.append((now, kind))
-        self.storage.write_text(self.user_id, self.account_key, HISTORY_FILE,
+        self.storage.write_text(self.user_id, self.account_key, GUANJIA_HISTORY if self.guanjia else HISTORY_FILE,
             json.dumps({"version": 1, "seller": self.reference, "events": self.events}, separators=(",", ":")))
         return now, time.monotonic()
 
@@ -105,4 +109,4 @@ class CatalogRequestLog:
     def summary(self, reason):
         now = time.time()
         return {**self.context, "stopped_reason": reason, "elapsed_ms": round((time.monotonic() - self.started) * 1000),
-                "windows": window_counts(self.events, now), "detail_wait_seconds": detail_wait(self.events, now)}
+                "windows": window_counts(self.events, now), "detail_wait_seconds": 0 if self.guanjia else detail_wait(self.events, now)}

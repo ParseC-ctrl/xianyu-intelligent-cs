@@ -438,6 +438,7 @@ def main():
         "first_registration_available": False,
         "bootstrap_available": False,
         "password_min_length": 12,
+        "customer_service_only": False,
     }
     assert client.get("/api/version/public").json() == {
         "version": VERSION,

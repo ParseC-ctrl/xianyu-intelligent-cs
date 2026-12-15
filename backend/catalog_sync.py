@@ -40,7 +40,7 @@ def request_counts():
 
 def public_counts(value):
     keys = request_counts()
-    if not isinstance(value, dict) or not all(type(value.get(k)) is int and 0 <= value[k] <= 1000 for k in keys):
+    if not isinstance(value, dict) or not all(type(value.get(k)) is int and 0 <= value[k] <= 1000000 for k in keys):
         return None
     return {k: value[k] for k in keys}
 

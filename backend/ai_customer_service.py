@@ -2255,6 +2255,11 @@ class AIService:
                 # 沙盘预览仍保持严格报错。
                 if not tolerant_item or exc.code != "item_not_found":
                     raise
+                snapshot = self._read_root_json(scope, SNAPSHOT_FILE, None)
+                if (isinstance(snapshot, dict) and snapshot.get("source") == "guanjia"
+                        and str(item_id) in snapshot.get("inactive_item_ids", [])):
+                    # Never let an old message card restore a retired listing.
+                    raise
             else:
                 trusted_facts = product_facts(product)
             if item_context is not None:

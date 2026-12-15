@@ -976,6 +976,9 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
 def sync_shop(cookie_header: str, request_func=None, *, include_details: bool = False,
               previous_snapshot: dict | None = None, before_request=None, item_ids=None, resume_cached=False,
               progress=None, refresh_all=False, verify_only=False) -> dict:
+    from guanjia_api import enabled as guanjia_enabled
+    if guanjia_enabled() and not verify_only:
+        raise ShopSyncError("guanjia_only", "请在商品资料页手动同步闲管家商品")
     if (not isinstance(verify_only, bool) or (verify_only and include_details)
             or (refresh_all and (resume_cached or item_ids is not None))
             or not isinstance(include_details, bool) or not isinstance(resume_cached, bool) or not isinstance(refresh_all, bool)

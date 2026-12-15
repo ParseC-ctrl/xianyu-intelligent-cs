@@ -30,6 +30,7 @@ services:
       SAAS_ALLOW_REGISTRATION: "0"
       SAAS_KNOWLEDGE_ONLY: "1"
       SAAS_CUSTOMER_SERVICE_ONLY: "1"
+      XIANYU_CATALOG_SOURCE: guanjia
       SAAS_DISABLE_UPSTREAM_UPDATES: "1"
       SAAS_DB: /data/saas.db
       SAAS_TENANTS_DIR: /data/tenants

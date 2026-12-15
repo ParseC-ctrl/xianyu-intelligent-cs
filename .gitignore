@@ -35,6 +35,9 @@ test-codes.txt
 data/
 runtime-data/
 catalog_request_window.json
+guanjia_request_window.json
+guanjia_catalog.json
+guanjia_pending.json
 .narrafork/
 .local/
 logs/

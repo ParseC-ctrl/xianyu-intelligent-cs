@@ -21,6 +21,8 @@ from collections.abc import Callable
 
 from account_storage import AccountStorage, AccountStorageError
 from db import DB
+import guanjia_api
+import guanjia_catalog
 from update_maintenance import maintenance_active
 from shop_sync import (
     SYNC_COOLDOWN_SECONDS,
@@ -292,6 +294,7 @@ class JobConsumer:
                 int(row["user_id"]), str(account["account_key"]),
                 f"consumer-connect:{os.getpid()}:{threading.get_ident()}:{time.time_ns()}",
                 SYNC_MAX_SECONDS + 120,
+                catalog_only=guanjia_api.enabled() and str(row["idempotency_key"]).startswith("guanjia:"),
             )
         except ShopSyncError as error:
             return self._defer_sync(row, error)
@@ -324,6 +327,10 @@ class JobConsumer:
 
         try:
             payload = self._payload(row)
+            official = payload.get("provider") == "guanjia"
+            if official != guanjia_api.enabled() or (official and not str(row["idempotency_key"]).startswith("guanjia:")):
+                self._fail(row, "stale_job", "商品来源已更换，请手动重新同步")
+                return "failed"
             # Replacement jobs carry a fingerprint but cannot be safely
             # replayed by this process because their candidate Cookie exists
             # only in the API request.  Fail closed instead of trusting it.
@@ -354,22 +361,28 @@ class JobConsumer:
                     return "failed"
 
             account_key = str(account["account_key"])
-            cookie_header = _safe_read(self.storage, user_id, "cookies.txt", account_key)
-            if not cookie_header:
-                self._fail(row, "unconfigured", "店铺尚未连接")
-                self._account_state(self.db, user_id, "unconfigured", account=account)
-                return "failed"
-            normalized, cookies = parse_cookie_header(cookie_header)
-            expected_fingerprint = str(payload.get("cookie_fingerprint") or "")
-            if include_details and not re.fullmatch(r"[0-9a-f]{24}", expected_fingerprint):
-                raise ValueError("invalid catalog Cookie fingerprint")
-            actual_fingerprint = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
-            if expected_fingerprint and expected_fingerprint != actual_fingerprint:
-                self._fail(row, "stale_job", "店铺登录信息已更新，请重新检测")
-                return "failed"
-            # Parsing above also ensures the account reference is available;
-            # do not persist it or expose it in the job response.
-            _ = account_ref(cookies)
+            if official:
+                from access import is_platform_admin
+                if not include_details or not is_platform_admin(self.db.get_user_by_id(user_id)):
+                    self._fail(row, "guanjia_access", "当前账号无法同步多店铺商品")
+                    return "failed"
+            else:
+                cookie_header = _safe_read(self.storage, user_id, "cookies.txt", account_key)
+                if not cookie_header:
+                    self._fail(row, "unconfigured", "店铺尚未连接")
+                    self._account_state(self.db, user_id, "unconfigured", account=account)
+                    return "failed"
+                normalized, cookies = parse_cookie_header(cookie_header)
+                expected_fingerprint = str(payload.get("cookie_fingerprint") or "")
+                if include_details and not re.fullmatch(r"[0-9a-f]{24}", expected_fingerprint):
+                    raise ValueError("invalid catalog Cookie fingerprint")
+                actual_fingerprint = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+                if expected_fingerprint and expected_fingerprint != actual_fingerprint:
+                    self._fail(row, "stale_job", "店铺登录信息已更新，请重新检测")
+                    return "failed"
+                # Parsing above also ensures the account reference is available;
+                # do not persist it or expose it in the job response.
+                _ = account_ref(cookies)
         except ShopSyncError as error:
             self._fail(row, error.code, str(error))
             self._account_state(self.db, user_id, error.code, account=account)
@@ -394,33 +407,39 @@ class JobConsumer:
                         or current is None or int(current["user_id"]) != user_id or current["status"] != "running"
                         or current["lease_owner"] != self.owner or float(current["lease_until"] or 0) <= time.time()):
                     raise ShopSyncPersistenceError("商品同步任务已停止或失去租约，本次结果已丢弃")
-            run_shop_sync_inner(
-                db=self.db,
-                read_secret=lambda uid, name, key=account_key: _safe_read(
-                    self.storage, uid, name, key
-                ),
-                write_secret=lambda uid, name, value, key=account_key: _safe_write(
-                    self.storage, uid, name, value, key
-                ),
-                load_verified_snapshot=self.load_snapshot_func,
-                sync_account_state=lambda uid, code, snapshot=None, account=None: self._account_state(
-                    self.db, uid, code, snapshot, account
-                ),
-                user_id=user_id,
-                cookie_header=normalized,
-                replace_cookie=False,
-                account=account,
-                sync_func=self.sync_func,
-                reserve_sync_func=self.reserve_sync_func,
-                lease_owner_prefix="consumer",
-                connection_lease=connection_lease,
-                include_details=include_details,
-                ensure_job=ensure_sync_job_current,
-                item_ids=item_ids,
-                resume_cached=resume_cached,
-                refresh_all=refresh_all,
-                progress_job_id=job_id if include_details else None,
-            )
+            if official:
+                def ensure_catalog_current():
+                    ensure_sync_job_current()
+                    ShopConnectionCoordinator(self.db).renew(connection_lease, SYNC_MAX_SECONDS + 120)
+                guanjia_catalog.run(self.db, self.storage, user_id, account, payload, job_id, ensure_catalog_current)
+            else:
+                run_shop_sync_inner(
+                    db=self.db,
+                    read_secret=lambda uid, name, key=account_key: _safe_read(
+                        self.storage, uid, name, key
+                    ),
+                    write_secret=lambda uid, name, value, key=account_key: _safe_write(
+                        self.storage, uid, name, value, key
+                    ),
+                    load_verified_snapshot=self.load_snapshot_func,
+                    sync_account_state=lambda uid, code, snapshot=None, account=None: self._account_state(
+                        self.db, uid, code, snapshot, account
+                    ),
+                    user_id=user_id,
+                    cookie_header=normalized,
+                    replace_cookie=False,
+                    account=account,
+                    sync_func=self.sync_func,
+                    reserve_sync_func=self.reserve_sync_func,
+                    lease_owner_prefix="consumer",
+                    connection_lease=connection_lease,
+                    include_details=include_details,
+                    ensure_job=ensure_sync_job_current,
+                    item_ids=item_ids,
+                    resume_cached=resume_cached,
+                    refresh_all=refresh_all,
+                    progress_job_id=job_id if include_details else None,
+                )
         except ShopSyncError as error:
             if error.code in {"sync_cooldown", "sync_busy", "risk_cooldown"}:
                 # Local protection is scheduling, not a failed platform call.

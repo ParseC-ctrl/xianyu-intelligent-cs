@@ -5748,6 +5748,40 @@ async function checkCustomerAccounts(browser, baseUrl) {
       await page.waitForFunction(() => !document.querySelector("#customerCatalogSync").disabled);
     }
     assert.deepEqual(submissions, [{}, { item_ids: ["123"] }, { refresh_all: true }, { continue_batch: true }]);
+    let catalogReads = 0;
+    await page.route(/\/api\/bot\/catalog$/, (route) => {
+      catalogReads++;
+      return route.fulfill({ json: {
+        provider: "guanjia", account_identity: "b".repeat(24), paused: false,
+        shops: [{ id: "a", name: "模拟店甲", customer_service: true }, { id: "b", name: "模拟店乙" }],
+        products: ["在售", "在售", "已售出"].map((status, i) => ({
+          id: String(110 + i), shop: i ? "b" : "a", product_id: "1000000000000000" + i,
+          title: "模拟鞋款" + i, stock: i === 2 ? 0 : 1, status, knowledge_status: i ? "archive" : "matched"
+        })),
+        catalog_sync: { status: "ready", mode: "incremental", active_count: 2, target_count: 1,
+          new_count: 0, skipped: 2, requests: { profile: 0, listing: 1, detail: 0, total: 1 } },
+      } });
+    });
+    await openView(page, "shops");
+    await openView(page, "catalog");
+    await page.locator('[data-catalog-shop="b"]').waitFor();
+    const beforeSwitch = catalogReads;
+    assert.match(await page.locator("#customerCatalogRequests").textContent(), /共请求闲管家 1 次/);
+    assert.equal(await page.locator("[data-catalog-id]").count(), 2);
+    await page.locator('[data-catalog-shop="b"]').click();
+    assert.equal(await page.locator("[data-catalog-id]").count(), 1);
+    assert.match(await page.locator("#catalogProductSource").textContent(), /模拟店乙.*10000000000000001/);
+    await page.selectOption("#catalogStatusFilter", "已售出");
+    assert.equal(await page.locator("#customerCatalogStatus").textContent(), "已售出");
+    assert.equal(catalogReads, beforeSwitch);
+    assert.equal(submissions.length, 4);
+    for (const [button, expected] of [["#customerCatalogRefreshItem", { item_ids: ["112"] }], ["#customerCatalogSync", {}]]) {
+      const sent = page.waitForResponse((r) => r.url().endsWith("/api/bot/catalog/sync"));
+      await page.locator(button).click();
+      await sent;
+      await page.waitForFunction(() => !document.querySelector("#customerCatalogSync").disabled);
+      assert.deepEqual(submissions.at(-1), expected);
+    }
     await openView(page, "shops");
     await page.locator("#shopAuthHistory").waitFor({ state: "attached" });
     assert.match(await page.locator("#shopLoginRequests").textContent(), /8 次.*账号验证 1 次/);
