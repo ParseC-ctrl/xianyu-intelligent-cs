@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-intelligent-cs";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261214-01";
+  const ASSET_VERSION = "20261214-02";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -1569,7 +1569,7 @@
 
   function newCustomerCatalogState() {
     return { products: [], selectedId: "", search: "", syncedAt: "", truncated: false,
-      loading: null, readGeneration: 0, accountIdentity: "", error: "", syncSummary: null, paused: null, pauseSaving: false, syncing: false, jobId: "", jobGeneration: "", jobChecking: false,
+      loading: null, readGeneration: 0, accountIdentity: "", error: "", syncSummary: null, traffic: null, paused: null, pauseSaving: false, syncing: false, jobId: "", jobGeneration: "", jobChecking: false,
       settings: null, settingsLoading: null, settingsSaving: false, settingsDirty: false,
       progress: null, progressJobStatus: "", progressError: "", progressFinished: false,
       progressTimer: 0, progressGeneration: 0, progressInflight: false };
@@ -1611,7 +1611,7 @@
       stage: jobStatus === "retry" ? "正在等待冷却结束" : jobStatus === "queued" ? "等待同步" : "正在统计商品列表",
       counts: error ? "进度暂时无法读取，已有任务会继续，稍后自动重试。" : jobStatus === "retry"
         ? "已保留同步任务，等待期间无需重复点击。" : "正在等待商品数量，尚不能确定进度。",
-      eta: "本阶段预计剩余：估算中", batch: "增量每批最多 5 件，全量每批最多 20 件，需手动续批。", ratio: null, updated: "",
+      eta: "本阶段预计剩余：估算中", batch: "默认只同步列表，全量同步每批最多查 3 件详情。", ratio: null, updated: "",
     };
     const count = (key) => Number.isInteger(progress[key]) && progress[key] >= 0 ? progress[key] : 0;
     const phases = { listing: "正在统计商品列表", details: "正在读取商品详情", images: "正在核对商品图片", saving: "正在保存商品资料" };
@@ -1635,9 +1635,9 @@
     }
     const ratio = unknownTotal ? null : Math.max(0, Math.min(finished ? 100 : 99, count("completed") / progress.total * 100));
     const remaining = Number.isInteger(progress.remaining_after_batch) && progress.remaining_after_batch >= 0 ? progress.remaining_after_batch : null;
-    const later = remaining === null ? "后续待补数量仍在统计。" : "本批之外仍待补 " + remaining + " 件详情" + (remaining > 0 ? "，需手动继续下一批。" : "。");
-    const batch = progress.phase === "listing" ? "正在统计待补详情数量。"
-      : progress.phase === "saving" ? "保存当前批次的资料，不代表所有商品详情都成功。" + later
+    const later = remaining ? "另有 " + remaining + " 件可按需补充资料。" : "";
+    const batch = progress.phase === "listing" ? "正在核对在售商品。"
+      : progress.phase === "saving" ? "正在保存本批资料。" + later
       : "本阶段本批已处理 " + count("batch_completed") + " / " + count("batch_total") + " 件；" + later;
     return { stage, counts, eta, ratio, batch,
       updated: Number.isFinite(updatedAt) ? "最近更新：" + formatDate(progress.updated_at) : "" };
@@ -1736,24 +1736,39 @@
     return label + "共请求闲鱼 " + requests.total + " 次 · 账号验证 " + requests.profile + " 次 · 商品列表 " + requests.listing + " 次 · 商品详情 " + requests.detail + " 次";
   }
 
+  function catalogTrafficText(traffic) {
+    const stamp = Date.parse(traffic?.as_of || "");
+    const counts = [1, 5, 30].map((minutes) => traffic?.windows?.[minutes]);
+    if (!Number.isFinite(stamp) || !counts.every((v) => Number.isInteger(v?.total) && Number.isInteger(v?.detail))) return "";
+    const wait = Number(traffic.detail_wait_seconds);
+    const until = wait > 0 ? " · 详情本地冷却至 " + new Date(stamp + wait * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+    return "截至 " + formatDate(traffic.as_of) + "，本店商品同步近 1 / 5 / 30 分钟分别请求 " +
+      counts.map((v) => v.total).join(" / ") + " 次，其中详情 " + counts.map((v) => v.detail).join(" / ") + " 次" + until;
+  }
+
   function customerCatalogSyncSummary(catalog) {
     const summary = catalog.syncSummary;
     if (!summary || !["ready", "partial"].includes(summary.status)) return "同步任务已结束，请查看每件商品的详情状态。";
     const remaining = Number(summary.remaining_pending || 0);
-    const label = { incremental: "增量同步", full: "全量同步", single: "单件刷新", continue: "继续同步" }[summary.mode] || "商品同步";
+    const label = { listing: "商品列表同步", incremental: "增量同步", full: "全量同步", single: "单件刷新", continue: "继续同步" }[summary.mode] || "商品同步";
     const stop = { risk_control: "平台限制了本次请求", verification_required: "平台要求验证", platform_busy: "平台繁忙",
+      risk_cooldown: "本地请求保护中", detail_cooldown: "已达到本店详情查询的本地限制",
       cookie_expired: "登录已失效", account_restricted: "账号受限", paused: "已暂停" }[summary.stopped_reason];
+    if (summary.mode === "listing" && !stop) return "商品列表已更新，新增 " + (summary.new_count || 0) + " 件，未请求详情。";
+    if (summary.mode === "single" && !stop && summary.attempted === 1 && Number.isInteger(summary.batch_failed)) {
+      return summary.batch_failed ? "这件商品的详情获取失败，已保留原有资料。" : "这件商品的详情已更新。";
+    }
     const parts = [label + (stop ? "已停止，" + stop : summary.status === "partial" ? "部分完成" : "已完成")];
     if (Number.isInteger(summary.new_count)) parts.push("新增 " + summary.new_count + " 件");
     parts.push("已查询详情 " + (summary.attempted || 0) + " 件", "待补 " + remaining + " 件");
-    if (summary.failed) parts.push("失败 " + summary.failed + " 件，可稍后单件刷新");
-    if (remaining && !stop) parts.push("请手动继续下一批");
+    if (summary.batch_failed) parts.push("本批失败 " + summary.batch_failed + " 件");
+    if (remaining && !stop && summary.full_review) parts.push("可手动继续下一批");
     return parts.join("，") + "。";
   }
 
   function catalogSyncLabel(value) {
     return ({ synced: "详情已同步", success: "详情已同步", ready: "详情已同步", cached: "已有本地详情",
-      partial: "详情不完整", pending: "等待详情同步", not_synced: "尚未同步详情", syncing: "正在同步详情",
+      partial: "详情不完整", pending: "详情可按需刷新", not_synced: "尚未同步详情", syncing: "正在同步详情",
       failed: "详情同步失败", error: "详情同步失败", unavailable: "详情暂不可用" })[String(value || "")] || "详情状态尚未确认";
   }
 
@@ -1849,12 +1864,12 @@
     ["#customerCatalogSync", "#customerSyncProducts", "#customerCatalogRefreshAll"].forEach((selector) => { setBusy($(selector), catalog.syncing); if ($(selector)) $(selector).disabled = busy || catalog.pauseSaving || catalog.paused === true; });
     const remaining = Number(catalog.syncSummary?.remaining_pending || 0);
     const nextBatch = $("#customerCatalogNextBatch");
-    if (nextBatch) { nextBatch.hidden = catalog.paused === true || remaining <= 0; nextBatch.disabled = busy || catalog.pauseSaving; }
+    if (nextBatch) { nextBatch.hidden = catalog.paused === true || remaining <= 0 || !catalog.syncSummary?.full_review; nextBatch.disabled = busy || catalog.pauseSaving; }
     const pause = $("#customerCatalogPause");
     if (pause) { pause.hidden = !busy || catalog.paused === true; pause.disabled = catalog.pauseSaving || catalog.paused !== false; setBusy(pause, catalog.pauseSaving); }
     const resume = $("#customerCatalogResume");
     if (resume) { resume.hidden = catalog.paused !== true; resume.disabled = busy || catalog.pauseSaving; }
-    text("#customerCatalogPausedStatus", catalog.paused === true ? "同步已暂停。点击继续同步只处理一批。" : "增量每批最多补查 5 件详情。继续下一批只补待处理商品，不重复读取列表。");
+    text("#customerCatalogPausedStatus", catalog.paused === true ? "同步已暂停。点击继续同步只处理一批。" : "");
     $("#customerCatalogRefresh").hidden = !catalog.error;
     $("#customerCatalogRefresh").disabled = Boolean(catalog.loading || catalog.jobChecking);
   }
@@ -1866,6 +1881,7 @@
     renderCustomerCatalogSyncControls();
     text("#customerCatalogSnapshot", (catalog.syncedAt ? "最近保存：" + formatDate(catalog.syncedAt) : "尚未保存同步时间") + " · " + catalog.products.length + " 个本地商品" + (catalog.truncated ? " · 当前快照未包含全部商品" : ""));
     text("#customerCatalogRequests", catalogRequestText(catalog.syncSummary?.requests, "上次保存的批次"));
+    text("#customerCatalogTraffic", catalogTrafficText(catalog.traffic));
     text("#customerCatalogSyncSummary", catalog.syncSummary ? customerCatalogSyncSummary(catalog) : "");
     const query = catalog.search.trim().toLocaleLowerCase();
     const products = catalog.products.filter((item) => [item.title, item.code, item.id].some((value) => String(value || "").toLocaleLowerCase().includes(query)));
@@ -1875,7 +1891,7 @@
     const selected = products.find((item) => String(item.id) === catalog.selectedId);
     if ($("#customerCatalogRefreshItem")) $("#customerCatalogRefreshItem").disabled = !selected || busy || catalog.pauseSaving || catalog.paused === true;
     text("#customerCatalogTitle", selected?.title || "选择商品查看资料");
-    text("#customerCatalogDescription", selected ? selected.description || "尚未保存商品描述。手动同步可能逐件查询详情。" : "这里显示本地保存的商品资料。");
+    text("#customerCatalogDescription", selected ? selected.description || "暂无商品描述，可点击“刷新这件商品”获取。" : "这里显示本地保存的商品资料。");
     text("#customerCatalogPrice", selected?.price === null || selected?.price === undefined || selected?.price === "" ? "未保存" : String(selected.price));
     text("#customerCatalogStatus", ({ active: "在售", onsale: "在售", on_sale: "在售", sold: "已售", sold_out: "已售", offline: "已下架", deleted: "已删除" })[String(selected?.status || "").toLowerCase()] || (selected ? "状态尚未确认" : "--"));
     text("#customerCatalogDetailStatus", selected ? catalogSyncLabel(selected.detail_sync_status) : "--");
@@ -1906,7 +1922,7 @@
         }
         catalog.accountIdentity = identity;
         if (identity) restoreCustomerCatalogJob(catalog, context);
-        catalog.products = result.products; catalog.syncedAt = result.synced_at || ""; catalog.truncated = result.truncated === true; catalog.syncSummary = result.catalog_sync || null; catalog.paused = typeof result.paused === "boolean" ? result.paused : null; catalog.error = "";
+        catalog.products = result.products; catalog.syncedAt = result.synced_at || ""; catalog.truncated = result.truncated === true; catalog.syncSummary = result.catalog_sync || null; catalog.traffic = result.traffic || null; catalog.paused = typeof result.paused === "boolean" ? result.paused : null; catalog.error = "";
         if (isPlatformAdmin() && result.settings && !catalog.settingsDirty && !catalog.settingsSaving) {
           try { catalog.settings = parseCustomerCatalogSettings({ settings: result.settings }); } catch (error) { formMessage("#customerCatalogSettingsMessage", error.message); }
         }
@@ -2011,7 +2027,7 @@
     if (catalog.paused === true && !resume) { formMessage("#customerCatalogMessage", "同步已暂停，请点击继续同步。"); return; }
     if (itemIds && (itemIds.length !== 1 || !catalog.products.some((product) => String(product.id) === String(itemIds[0])))) { formMessage("#customerCatalogMessage", "请先选择当前账号的商品。"); return; }
     catalog.syncing = true; catalog.progress = null; catalog.progressFinished = false; catalog.progressError = ""; catalog.progressJobStatus = "queued"; renderCustomerCatalog();
-    formMessage("#customerCatalogMessage", itemIds ? "正在刷新选中的商品详情。" : refreshAll ? "正在核对全店商品列表，本批最多查询 20 件详情。" : nextBatch || resume ? "正在继续上次同步。" : "正在检查最新商品，本批最多查询 5 件详情。", true);
+    formMessage("#customerCatalogMessage", itemIds ? "正在刷新选中的商品详情。" : refreshAll ? "正在核对全店商品列表，本批最多查询 3 件详情。" : nextBatch || resume ? "正在继续上次同步。" : "正在同步商品列表，保留已缓存的详情。", true);
     try {
       const result = await accountScopedApi(context, resume ? "/api/bot/catalog/resume" : "/api/bot/catalog/sync", {
         method: "POST", headers: { Prefer: "respond-async" }, body: JSON.stringify(itemIds ? { item_ids: itemIds.map(String) } : refreshAll ? { refresh_all: true } : nextBatch ? { continue_batch: true } : {}),

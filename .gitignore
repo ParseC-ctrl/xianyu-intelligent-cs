@@ -34,6 +34,7 @@ test-codes.txt
 *.api.lock
 data/
 runtime-data/
+catalog_request_window.json
 .narrafork/
 .local/
 logs/

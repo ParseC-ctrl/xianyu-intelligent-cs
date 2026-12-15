@@ -15,7 +15,8 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from catalog_sync import BLOCKING_CODES, catalog_sync_paused, validate_item_ids, CatalogProgressWriter, report_progress
+from catalog_sync import BLOCKING_CODES, catalog_sync_paused, validate_item_ids, CatalogProgressWriter, report_progress, request_counts
+from catalog_requests import CatalogRequestLog, HISTORY_FILE
 
 from shop_sync import (
     PERSISTED_SYNC_CODES,
@@ -241,10 +242,10 @@ def _run_shop_sync_owned(
     heartbeat_lost = threading.Event()
     heartbeat = None
     progress = None
-    def failed_progress():
+    def failed_progress(reason="sync_error"):
         if progress is not None:
             try:
-                progress.finish("failed")
+                progress.finish("failed", reason)
             except (OSError, ValueError, RuntimeError):
                 # A lost identity/lease is itself a reason to refuse a write.
                 pass
@@ -335,6 +336,7 @@ def _run_shop_sync_owned(
                 raise ShopSyncError("catalog_paused", "商品同步已暂停")
 
         if include_details:
+            mode = "single" if item_ids else "full" if refresh_all else "continue" if resume_cached else "listing"
             if progress_job_id is not None:
                 def ensure_progress_current():
                     ensure_job()
@@ -345,6 +347,11 @@ def _run_shop_sync_owned(
                 progress = CatalogProgressWriter(_account_storage(), user_id, account_key,
                     {"job_id": progress_job_id, "account_id": account_id, "account_generation": account_generation,
                      "cookie_fingerprint": hashlib.sha256(normalized.encode()).hexdigest()[:24]}, ensure_progress_current)
+                progress.audit = CatalogRequestLog(progress, attempted_account_ref,
+                    read_secret(user_id, HISTORY_FILE, account_key), mode)
+                job = db.get_job(progress_job_id)
+                if job is not None:
+                    progress.audit.context["queue_ms"] = max(0, round((time.time() - job["created_at"]) * 1000))
                 report_progress(progress, "listing", total=None)
             def renew_sync_leases():
                 while not heartbeat_done.wait(30):
@@ -373,21 +380,37 @@ def _run_shop_sync_owned(
                 if not supports("refresh_all"):
                     raise ShopSyncPersistenceError("当前同步实现不支持全部详情检查")
                 options["refresh_all"] = True
-            snapshot = sync_func(normalized, **options)
+            # If a selected detail was saved before pausing on its image,
+            # resume only that local image check, never the store's pending list.
+            previous_receipt = (previous_snapshot or {}).get("catalog_sync") or {}
+            images_only = (mode == "continue" and previous_receipt.get("stopped_reason") == "paused"
+                           and previous_receipt.get("resume_image_ids"))
+            if images_only:
+                item_ids = validate_item_ids(images_only)
+                receipt = {**previous_receipt, "status": "ready", "stopped_reason": "", "attempted": 0,
+                           "requested": 0, "requests": request_counts()}
+                receipt.pop("resume_image_ids")
+                snapshot = {**previous_snapshot, "catalog_sync": receipt}
+            else:
+                snapshot = sync_func(normalized, **options)
             # Only successful new details (or paused visual checks) are enriched.
             # This sends a public CDN URL to the AI provider, never Xianyu cookies.
             from catalog_sku import needs_sku_check
             old_products = {str(p.get("id")): p for p in (previous_snapshot or {}).get("products", [])}
-            if str((snapshot.get("catalog_sync") or {}).get("stopped_reason", "")) not in BLOCKING_CODES and any(
-                    needs_sku_check(p, old_products.get(str(p.get("id")))) for p in snapshot.get("products", [])):
+            receipt = snapshot.get("catalog_sync") or {}
+            check_images = (mode != "listing" and receipt.get("mode") != "listing"
+                            and receipt.get("stopped_reason") not in BLOCKING_CODES | {"paused"})
+            if check_images and any(
+                    needs_sku_check(p, old_products.get(str(p.get("id")))) for p in snapshot.get("products", [])
+                    if not item_ids or p["id"] in item_ids):
                 from ai_customer_service import AIService
                 from user_ai_connection import UserAIConnections
                 from catalog_sku import enrich_snapshot_skus
                 image_service = AIService(_account_storage().root)
                 image_service.user_connections = UserAIConnections(db, image_service)
                 snapshot = enrich_snapshot_skus(snapshot, previous_snapshot, image_service,
-                    (user_id, int(account["id"]), account_key), protect_detail_request, progress=progress)
-            elif progress is not None:
+                    (user_id, int(account["id"]), account_key), protect_detail_request, progress=progress, item_ids=item_ids)
+            elif progress is not None and check_images:
                 report_progress(progress, "images", total=0, skipped=len(snapshot.get("products", [])))
             if heartbeat_lost.is_set():
                 raise ShopSyncPersistenceError("商品同步租约已失效，本次结果已丢弃")
@@ -406,7 +429,7 @@ def _run_shop_sync_owned(
                 snapshot.get("products", []), previous_snapshot, snapshot.get("account_ref"))
         ensure_account_current()
     except ShopSyncError as error:
-        failed_progress()
+        failed_progress(error.code)
         # A failed replacement must not make a still-valid previous account
         # look broken. Checks against a saved Cookie do persist a blocking
         # result so the next status request can explain what needs attention.
@@ -461,14 +484,15 @@ def _run_shop_sync_owned(
         persisted_snapshot.pop("verified_at", None)
         save_snapshot(user_id, persisted_snapshot, account_key)
         # A retained receipt describes an earlier catalogue job, not this login.
-        stopped_reason = "" if replace_cookie else str((snapshot.get("catalog_sync") or {}).get("stopped_reason") or "")
-        if stopped_reason == "paused":
-            # Pausing is only a local scheduling decision. It must not
-            # promote an unverified connection or clear an earlier risk state.
+        receipt = {} if replace_cookie else snapshot.get("catalog_sync") or {}
+        stopped_reason = str(receipt.get("stopped_reason") or "")
+        if stopped_reason == "paused" or (receipt.get("requests") or {}).get("total") == 0:
+            # Local-only operations must not clear an earlier risk state.
             if progress is not None:
                 report_progress(progress, "saving", total=1, completed=1, succeeded=1,
                                 remaining_after_batch=int((snapshot.get("catalog_sync") or {}).get("remaining_pending", 0)))
-                progress.finish("paused")
+                status = "paused" if stopped_reason == "paused" else "partial" if stopped_reason else "completed"
+                progress.finish(status, stopped_reason)
             return snapshot
         persisted_code = stopped_reason if stopped_reason in BLOCKING_CODES else "verified"
         try:
@@ -490,8 +514,7 @@ def _run_shop_sync_owned(
         if progress is not None:
             report_progress(progress, "saving", total=1, completed=1, succeeded=1,
                             remaining_after_batch=int((snapshot.get("catalog_sync") or {}).get("remaining_pending", 0)))
-            receipt = snapshot.get("catalog_sync") or {}
-            progress.finish("partial" if receipt.get("status") == "partial" or stopped_reason else "completed")
+            progress.finish("partial" if receipt.get("status") == "partial" or stopped_reason else "completed", stopped_reason)
     except (OSError, ValueError, TypeError) as error:
         failed_progress()
         # A fenced/deleted account must not receive rollback writes from an

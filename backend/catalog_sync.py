@@ -20,7 +20,6 @@ DETAIL_REQUEST_INTERVAL = max(3.0, min(float(os.environ.get("SAAS_CATALOG_SYNC_R
 STOP_CODES = frozenset({"risk_control", "verification_required", "account_restricted", "cookie_expired",
                         "risk_cooldown", "platform_busy", "detail_identity_mismatch"})
 BLOCKING_CODES = STOP_CODES - {"detail_identity_mismatch"}
-INCREMENTAL_BATCH_SIZE = 5
 INCREMENTAL_PAGE_LIMIT = 3
 CATALOG_PROGRESS_NAME = "catalog_progress.json"
 
@@ -52,6 +51,7 @@ class CatalogProgressWriter:
         self.storage, self.user_id, self.account_key = storage, user_id, account_key
         self.identity, self.ensure_current = dict(identity), ensure_current
         self.requests = request_counts()
+        self.audit = None
         self.clock = clock or time.monotonic
         self.started_at, self.phase, self.phase_started, self.last = _now(), "", self.clock(), {}
 
@@ -85,11 +85,22 @@ class CatalogProgressWriter:
                                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         self.last = clean
 
-    def finish(self, status):
+    def finish(self, status, reason=""):
         if self.last:
             self(self.last, status=status)
+            summary = self.audit.summary(reason) if self.audit else {}
             print("[catalog-requests]", json.dumps({"job_id": self.identity["job_id"], "status": status,
-                                                    **self.requests}), flush=True)
+                                                    **self.requests, **summary}), flush=True)
+
+
+def listing_receipt(products, requests, new_count):
+    """A completed list scan is successful even when details were never requested."""
+    counts = {status: sum(p.get("detail_sync_status", "pending") == status for p in products)
+              for status in ("ready", "failed", "pending")}
+    return {"status": "ready", "mode": "listing", "full_review": False, "requests": requests,
+            "new_count": new_count, "requested": 0, "attempted": 0, "eligible": counts["pending"],
+            **counts, "remaining_pending": counts["pending"], "skipped_ready": counts["ready"],
+            "skipped_failed": counts["failed"], "stopped_reason": "", "completed_at": _now()}
 
 
 def pending_details(items, *, refresh_all=False, now=None):
@@ -277,16 +288,18 @@ def _detail_record(data, item_id, seller_id, stamp, listed_title="", listed_merc
 
 def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=None,
                             item_ids=None, progress=None, refresh_all=False, batch_size=DETAIL_BATCH_SIZE,
-                            clock=time.monotonic, sleeper=time.sleep):
+                            clock=time.monotonic, sleeper=time.sleep, decoded=False):
     item_ids = validate_item_ids(item_ids)
     products = pending_details(items, refresh_all=refresh_all)
     eligible = [item for item in products if item.get("detail_sync_status", "pending") == "pending"]
     selected = ([item for item in products if item["id"] in item_ids] if item_ids is not None else eligible[:batch_size])
     skipped_ready = sum(item.get("detail_sync_status") == "ready" for item in products if item not in selected)
     skipped_failed = sum(item.get("detail_sync_status") == "failed" for item in products if item not in selected)
+    original = {item["id"]: dict(item) for item in selected}
     for item in selected:
         item["detail_sync_status"] = "pending"
     attempted, stopped_reason, last_attempt, service_failures = 0, "", None, 0
+    retry_after = None
     def update(current=""):
         succeeded = sum(product.get("detail_sync_status") == "ready" for product in selected)
         failed = sum(product.get("detail_sync_status") == "failed" for product in selected)
@@ -312,7 +325,7 @@ def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=
             item_attempted = True
             last_attempt = clock()
             raw = call(DETAIL_API, {"itemId": str(product["id"])}, "a21ybx.item.0.0")
-            detail = _detail_record(_classify_response(raw), str(product["id"]), str(seller_id), _now(),
+            detail = _detail_record(raw if decoded else _classify_response(raw), str(product["id"]), str(seller_id), _now(),
                                     product.get("title", ""), product.get("list_merchant_code", ""),
                                     product.get("list_title_codes", []))
             # Never replace fresh list ownership/status/price with absent detail
@@ -336,10 +349,11 @@ def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=
             product.pop("detail_error_code", None)
             service_failures = 0
         except ShopSyncError as error:
-            if error.code == "catalog_paused":
+            if error.code in {"catalog_paused", "detail_cooldown"}:
                 if item_attempted:
                     attempted -= 1
-                stopped_reason = "paused"
+                stopped_reason = "paused" if error.code == "catalog_paused" else error.code
+                retry_after = error.retry_after
                 break
             product["detail_sync_status"] = "failed"
             product["detail_error_code"] = error.code
@@ -354,6 +368,11 @@ def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=
             # its previously verified cached facts untouched.
         finally:
             update(str(product["id"]))
+    # A blocked single refresh must not turn a previously verified item into
+    # pending work, or let resume fetch unrelated items.
+    if item_ids is not None:
+        for item in selected[attempted:]:
+            item.update(original[item["id"]])
     counts = {status: sum(item.get("detail_sync_status", "pending") == status for item in products) for status in ("ready", "failed", "pending")}
     if not stopped_reason and item_ids is None and counts["pending"]:
         stopped_reason = "batch_limit"
@@ -362,4 +381,11 @@ def refresh_catalog_details(items, seller_id, call, *, deadline, before_request=
                "skipped_ready": skipped_ready, "skipped_failed": skipped_failed, "remaining_pending": counts["pending"],
                "not_found_ids": [value for value in item_ids or [] if not any(item["id"] == value for item in products)],
                "stopped_reason": stopped_reason, "completed_at": _now()}
+    summary["batch_failed"] = sum(item.get("detail_sync_status") == "failed" for item in selected[:attempted])
+    if item_ids and not stopped_reason and not summary["batch_failed"] and not summary["not_found_ids"]:
+        summary["status"] = "ready"
+    if retry_after:
+        summary["retry_after"] = retry_after
+    if item_ids and stopped_reason == "paused":
+        summary["resume_item_ids"] = [item["id"] for item in selected[attempted:]]
     return products, summary

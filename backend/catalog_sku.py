@@ -142,11 +142,11 @@ def reconcile_sku(product, known, read_image, previous=None):
     return {**product, "sku_check": check, "codes": [selected] if selected else [], "codes_source": "sku_check"}
 
 
-def enrich_snapshot_skus(snapshot, previous, service, scope, before_request, progress=None):
+def enrich_snapshot_skus(snapshot, previous, service, scope, before_request, progress=None, item_ids=None):
     from catalog_sync import report_progress
     old_products = {str(p.get("id")): p for p in (previous or {}).get("products", []) if isinstance(p, dict)}
     fresh_all = [p for p in snapshot.get("products", [])
-                 if needs_sku_check(p, old_products.get(str(p.get("id"))))]
+                 if (not item_ids or p["id"] in item_ids) and needs_sku_check(p, old_products.get(str(p.get("id"))))]
     fresh = fresh_all[:20]
     succeeded = failed = 0
     def update(current=""):
@@ -214,6 +214,8 @@ def enrich_snapshot_skus(snapshot, previous, service, scope, before_request, pro
                 replacements[str(product["id"])] = {**product, "sku_check_pending": True}
         receipt = dict(snapshot.get("catalog_sync") or {})
         receipt.update(status="partial", stopped_reason=halt_reason)
+        if item_ids and halt_reason == "paused":
+            receipt["resume_image_ids"] = list(item_ids)
         receipt["remaining_pending"] = receipt.get("remaining_pending", 0) + sum(
             bool(p.get("sku_check_pending")) for p in replacements.values())
         snapshot = {**snapshot, "catalog_sync": receipt}

@@ -5722,24 +5722,32 @@ async function checkCustomerAccounts(browser, baseUrl) {
         return route.fulfill({ json: { ok: true } });
       }
       return route.fulfill({ json: {
-        account_identity: "a".repeat(24), products: [], paused: false,
-        catalog_sync: { status: "partial", mode: "incremental", remaining_pending: 2, attempted: 1,
-          requests: { profile: 0, listing: 1, detail: 1, total: 2 } },
+        account_identity: "a".repeat(24), products: [{ id: "123", title: "合成测试商品" }], paused: false,
+        traffic: { as_of: "2026-12-14T18:00:00Z", detail_wait_seconds: 0,
+          windows: { 1: { total: 1, detail: 0 }, 5: { total: 3, detail: 1 }, 30: { total: 9, detail: 4 } } },
+        catalog_sync: submissions.some((body) => body.refresh_all)
+          ? { status: "partial", mode: "full", full_review: true, remaining_pending: 2, attempted: 3,
+              requests: { profile: 0, listing: 1, detail: 3, total: 4 } }
+          : { status: "ready", mode: "listing", remaining_pending: 2, attempted: 0,
+              requests: { profile: 0, listing: 1, detail: 0, total: 1 } },
       } });
     });
     await desktopLogin(page, fixtures.me.username);
     await openView(page, "catalog");
-    await page.locator("#customerCatalogNextBatch").waitFor({ state: "visible" });
-    assert.match(await page.locator("#customerCatalogRequests").textContent(), /共请求闲鱼 2 次.*商品列表 1 次.*商品详情 1 次/);
+    await page.locator("[data-catalog-id='123']").click();
+    assert.equal(await page.locator("#customerCatalogNextBatch").isVisible(), false);
+    assert.equal(await page.locator("#customerCatalogSync").textContent(), "同步商品列表");
+    assert.match(await page.locator("#customerCatalogRequests").textContent(), /共请求闲鱼 1 次.*商品列表 1 次.*商品详情 0 次/);
+    assert.match(await page.locator("#customerCatalogTraffic").textContent(), /1 \/ 3 \/ 9 次.*0 \/ 1 \/ 4 次/);
     assert.deepEqual(submissions, []);
-    for (const selector of ["#customerCatalogSync", "#customerCatalogNextBatch", "#customerCatalogRefreshAll"]) {
+    for (const selector of ["#customerCatalogSync", "#customerCatalogRefreshItem", "#customerCatalogRefreshAll", "#customerCatalogNextBatch"]) {
       if (selector.endsWith("RefreshAll")) await page.locator(".catalog-more-actions summary").click();
       const submitted = page.waitForResponse((r) => r.url().endsWith("/api/bot/catalog/sync"));
       await page.locator(selector).click();
       await submitted;
       await page.waitForFunction(() => !document.querySelector("#customerCatalogSync").disabled);
     }
-    assert.deepEqual(submissions, [{}, { continue_batch: true }, { refresh_all: true }]);
+    assert.deepEqual(submissions, [{}, { item_ids: ["123"] }, { refresh_all: true }, { continue_batch: true }]);
     await openView(page, "shops");
     await page.locator("#shopAuthHistory").waitFor({ state: "attached" });
     assert.match(await page.locator("#shopLoginRequests").textContent(), /8 次.*账号验证 1 次/);

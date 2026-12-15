@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Synthetic HTTP/catalogue and durable consumer contracts; no marketplace I/O."""
 import hashlib
+import io
 import json
 import os
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
@@ -18,6 +23,7 @@ os.environ.update({"SAAS_DB": str(RUN / "control.db"), "SAAS_TENANTS_DIR": str(R
 sys.path.insert(0, str(ROOT / "backend"))
 import shop_sync
 import catalog_sync
+import catalog_requests
 from account_storage import AccountStorage
 from catalog_sync import refresh_catalog_details, merge_cached_details, DETAIL_API
 from db import DB
@@ -146,7 +152,7 @@ def active_only_contract():
                  if page == 1 else [{"id": "5", "title": "在卖", "itemStatus": "0"}])
         return success({"cardList": [{"cardData": c} for c in cards], "nextPage": page == 1})
     with patch.object(catalog_sync, "DETAIL_REQUEST_INTERVAL", 0):
-        snapshot = shop_sync.sync_shop(COOKIE, request_func=request, include_details=True)
+        snapshot = shop_sync.sync_shop(COOKIE, request_func=request, include_details=True, refresh_all=True)
     assert [p["id"] for p in snapshot["products"]] == ["5"]
     assert [d["pageNumber"] for a, d in calls if a == shop_sync.PRODUCTS_API] == [1, 2]
     assert [d["itemId"] for a, d in calls if a == DETAIL_API] == ["5"]
@@ -179,7 +185,7 @@ def http_contract():
         legacy = shop_sync.sync_shop(COOKIE)
         assert [api for api, _ in calls] == [shop_sync.PROFILE_API, shop_sync.PRODUCTS_API]
         calls.clear()
-        detailed = shop_sync.sync_shop(COOKIE, include_details=True)
+        detailed = shop_sync.sync_shop(COOKIE, include_details=True, refresh_all=True)
         assert [api for api, _ in calls] == [shop_sync.PROFILE_API, shop_sync.PRODUCTS_API, DETAIL_API]
         assert detailed["catalog_sync"]["status"] == "ready"
         item = detailed["products"][0]
@@ -204,8 +210,8 @@ def http_contract():
     with patch.object(catalog_sync, "DETAIL_REQUEST_INTERVAL", 0):
         detailed = shop_sync.sync_shop(COOKIE, request_func=lots, include_details=True, refresh_all=True)
     assert len(detailed["products"]) == 1000 and detailed["truncated"] is True and pages == list(range(1, 51))
-    assert detailed["catalog_sync"]["requested"] == detailed["catalog_sync"]["ready"] == 20
-    assert detailed["catalog_sync"]["remaining_pending"] == 980 and detailed["catalog_sync"]["stopped_reason"] == "batch_limit"
+    assert detailed["catalog_sync"]["requested"] == detailed["catalog_sync"]["ready"] == 3
+    assert detailed["catalog_sync"]["remaining_pending"] == 997 and detailed["catalog_sync"]["stopped_reason"] == "batch_limit"
     def ended_at_limit(api, data, spm):
         result = lots(api, data, spm)
         if api == shop_sync.PRODUCTS_API:
@@ -270,7 +276,7 @@ def incremental_contract():
     with patch.object(catalog_sync, "DETAIL_REQUEST_INTERVAL", 0):
         resumed = shop_sync.sync_shop(COOKIE, request_func=cached_request, include_details=True, previous_snapshot=snapshot, resume_cached=True)
         forced = shop_sync.sync_shop(COOKIE, request_func=cached_request, include_details=True, previous_snapshot=snapshot, resume_cached=True, item_ids=["100"])
-    assert resumed["catalog_sync"]["attempted"] == 5 and resumed["catalog_sync"]["remaining_pending"] == 18
+    assert resumed["catalog_sync"]["attempted"] == 3 and resumed["catalog_sync"]["remaining_pending"] == 20
     assert forced["catalog_sync"]["attempted"] == 1
     assert resumed["list_synced_at"] == snapshot["synced_at"]
     assert not catalog_sync.can_resume_snapshot({**snapshot, "list_synced_at":"2020-01-01T00:00:00+00:00"}, REFERENCE)
@@ -321,8 +327,10 @@ def low_request_contract():
         assert not login["products"] and not login["synced_at"]
         pages[1] = {"cardList": [card(i) for i in range(7)], "nextPage": False}
         first = run(login)
-        assert first["catalog_sync"]["requests"] == {"profile": 0, "listing": 1, "detail": 5, "total": 6}
-        assert first["catalog_sync"]["remaining_pending"] == 2
+        assert first["catalog_sync"]["requests"] == {"profile": 0, "listing": 1, "detail": 0, "total": 1}
+        assert first["catalog_sync"]["remaining_pending"] == 7
+        assert first["catalog_sync"]["status"] == "ready" and first["catalog_sync"]["mode"] == "listing"
+        assert first["catalog_sync"]["attempted"] == 0 and all(p["detail_sync_status"] == "pending" for p in first["products"])
         calls.clear()
         rebound = shop_sync.sync_shop(COOKIE + "; updated=fixture", request_func=transport,
                                        verify_only=True, previous_snapshot=first)
@@ -332,9 +340,13 @@ def low_request_contract():
         isolated = shop_sync.sync_shop(COOKIE, request_func=transport, verify_only=True,
                                        previous_snapshot={**first, "account_ref": "other"})
         assert not isolated["products"] and "catalog_sync" not in isolated
-        done = run(rebound, resume_cached=True)
-        assert [v["itemId"] for api, v in calls] == ["5", "6"]
-        assert done["catalog_sync"]["requests"]["total"] == 2
+        batch = run(rebound, refresh_all=True)
+        assert batch["catalog_sync"]["requests"] == {"profile": 0, "listing": 1, "detail": 3, "total": 4}
+        more = run(batch, resume_cached=True)
+        assert [v["itemId"] for api, v in calls] == ["3", "4", "5"]
+        done = run(more, resume_cached=True)
+        assert [v["itemId"] for api, v in calls] == ["6"]
+        assert done["catalog_sync"]["requests"]["total"] == 1
         for row in done["products"]:
             row["detail_synced_at"] = "2020-01-01T00:00:00+00:00"
         old = done["products"][0]
@@ -346,14 +358,16 @@ def low_request_contract():
         pages[1] = {"topItem": card(0), "cardList": [card(7)], "nextPage": True}
         pages[2] = {"cardList": [card(1, price="8.00"), card(2, itemStatus="1")], "nextPage": True}
         delta = run(same)
-        assert delta["catalog_sync"]["requests"] == {"profile": 0, "listing": 2, "detail": 1, "total": 3}
-        assert delta["catalog_sync"]["new_count"] == 1 and calls[-1][1]["itemId"] == "7"
+        assert delta["catalog_sync"]["requests"] == {"profile": 0, "listing": 2, "detail": 0, "total": 2}
+        assert delta["catalog_sync"]["new_count"] == 1 and all(api == shop_sync.PRODUCTS_API for api, _ in calls)
         by_id = {row["id"]:row for row in delta["products"]}
         assert "2" not in by_id and "6" in by_id and by_id["1"]["price"] == "8.00"
         assert delta["truncated"] and len(by_id) == 7
         pages[1] = {"cardList": [card(1, desc="修改正文")], "nextPage": True}
         changed = run(delta)
-        assert len(calls) == 2 and calls[-1][1] == {"itemId":"1"}
+        assert len(calls) == 1 and calls[0][0] == shop_sync.PRODUCTS_API
+        assert changed["products"][0]["detail_sync_status"] == "pending"
+        assert changed["products"][0]["description"] == "合成详情"
         single = run(changed, item_ids=["1"])
         assert len(calls) == 1 and calls[0][0] == DETAIL_API
         assert single["catalog_sync"]["requests"]["total"] == 1
@@ -367,10 +381,10 @@ def low_request_contract():
         capped = run(full)
         assert capped["catalog_sync"]["requests"]["listing"] == 3 and capped["truncated"]
         batch = run(capped, refresh_all=True)
-        assert batch["catalog_sync"]["requests"]["total"] == 24
+        assert batch["catalog_sync"]["requests"]["total"] == 7
         more = run(batch, resume_cached=True)
-        assert more["catalog_sync"]["requests"] == {"profile": 0, "listing": 0, "detail": 20, "total": 20}
-        assert more["catalog_sync"]["remaining_pending"] == 40
+        assert more["catalog_sync"]["requests"] == {"profile": 0, "listing": 0, "detail": 3, "total": 3}
+        assert more["catalog_sync"]["remaining_pending"] == 74
         def limited(api, data, spm):
             if api == DETAIL_API:
                 raise shop_sync.ShopSyncError("risk_control", "合成受限响应")
@@ -580,10 +594,110 @@ def consumer_contract():
     db.con.close()
 
 
+@patch.object(shop_sync, "TENANTS_ROOT", str(RUN / "traffic-tenants"))
+def traffic_contract():
+    """Exercise actual durable jobs, including failures that never save a listing."""
+    storage = AccountStorage(RUN / "traffic-tenants")
+    db = DB(str(RUN / "traffic.db"))
+    uid = db.create_user("traffic-owner", "fixture-test-pass")
+    account = db.ensure_default_shop_account(uid)
+    storage.write_text(uid, "default", "cookies.txt", COOKIE)
+    cached = {**product("105"), "detail_sync_status": "ready", "description_source": "detail",
+              "description": "private-body", "detail_synced_at": "2026-01-01T00:00:00+00:00"}
+    shop_sync.save_snapshot(uid, {"version": 1, "nickname": "合成店", "account_ref": REFERENCE,
+                                 "products": [cached], "synced_at": "2026-01-01T00:00:00+00:00"})
+    consumer = JobConsumer(db, storage=storage, reserve_sync_func=lambda *_: None, maintenance_func=lambda: False)
+    timer, output, calls = Clock(), io.StringIO(), []
+    clock = SimpleNamespace(time=lambda: 1700000000 + timer.now(), monotonic=timer.now, sleep=timer.sleep,
+                            strftime=time.strftime, localtime=time.localtime)
+    failure = None
+    def transport(request, timeout):
+        api = urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)["api"][0]
+        data = json.loads(urllib.parse.parse_qs(request.data.decode())["data"][0])
+        calls.append((api, data.get("itemId"), timer.now()))
+        if failure:
+            status, raw = failure
+            if status != 200:
+                raise urllib.error.HTTPError("private-url", status, "private-message", {}, io.BytesIO(json.dumps(raw).encode()))
+        elif api == shop_sync.PRODUCTS_API:
+            raw = success({"cardList": [{"id": str(i), "itemStatus": "0", "title": "测试商品",
+                                        "price": "2.00"} for i in range(100, 106)], "nextPage": False})
+        else:
+            assert api == DETAIL_API
+            raw = success({"itemDO": {"itemId": data["itemId"], "desc": "private-detail"}})
+        stream = io.BytesIO(json.dumps(raw).encode())
+        stream.status = 200
+        return stream
+
+    def run(label, *, expected="completed", **options):
+        payload = {"replace_cookie": False, "include_details": True, "account_generation": account["generation"],
+                   "cookie_fingerprint": hashlib.sha256(COOKIE.encode()).hexdigest()[:24], **options}
+        row = db.enqueue_job(uid, "shop_sync", label, account_id=account["id"], payload=payload, max_attempts=1)
+        assert consumer.run_once() == 1 and db.get_job(row["id"])["status"] == expected
+        return shop_sync.load_verified_snapshot(uid)
+
+    with (patch.object(shop_sync, "time", clock), patch.object(catalog_requests, "time", clock),
+          patch.object(shop_sync, "_last_request_at", -100.0),
+          patch.object(shop_sync, "CIRCUIT_PATH", str(RUN / "traffic-circuit.json")),
+          patch.object(catalog_sync, "DETAIL_REQUEST_INTERVAL", 0),
+          patch.object(shop_sync.urllib.request, "urlopen", side_effect=transport),
+          redirect_stdout(output)):
+        with patch("catalog_sku.enrich_snapshot_skus", side_effect=AssertionError("unexpected image check")):
+            listing = run("list")
+        assert calls == [(shop_sync.PRODUCTS_API, None, 0)]
+        assert listing["products"][-1]["description"] == "private-body"
+        with patch("catalog_sku.reconcile_sku", side_effect=shop_sync.ShopSyncError("catalog_paused", "暂停")):
+            paused = run("single", item_ids=["101"], resume_cached=True)
+        assert paused["catalog_sync"]["resume_image_ids"] == ["101"]
+        first = run("resume-image", resume_cached=True)
+        assert first["catalog_sync"]["status"] == "ready" and calls[-1][1] == "101"
+        assert first["catalog_sync"]["requests"]["total"] == 0 and "sku_check" in first["products"][1]
+        assert "sku_check" not in first["products"][-1] and len(calls) == 2
+        timer.sleep(60)
+        full = run("full", refresh_all=True)
+        assert [c[1] for c in calls] == [None, "101", None, "100", "101"]
+        assert calls[-1][2] - calls[-2][2] >= 10
+        assert full["catalog_sync"]["stopped_reason"] == "detail_cooldown"
+        assert full["catalog_sync"]["attempted"] == 2 and full["catalog_sync"]["batch_failed"] == 0
+        blocked = run("blocked", item_ids=["101"], resume_cached=True)
+        assert len(calls) == 5 and blocked["catalog_sync"]["requests"]["total"] == 0
+        assert blocked["products"][1]["detail_sync_status"] == "ready"
+        history = storage.read_text(uid, "default", catalog_requests.HISTORY_FILE)
+        assert catalog_requests.traffic_snapshot(history, REFERENCE)["windows"]["5"]["detail"] == 3
+        assert catalog_requests.traffic_snapshot(history, "different")["windows"]["30"]["total"] == 0
+        timer.sleep(301)
+        failure = (200, {"ret": ["FAIL_SYS_USER_VALIDATE::private-warning"], "data": {"url": "private-url"}})
+        risk = run("risk", resume_cached=True)
+        assert len(calls) == 6 and calls[-1][1] == "102"
+        assert risk["catalog_sync"]["stopped_reason"] == "risk_control"
+        assert risk["catalog_sync"]["requests"]["detail"] == 1
+        timer.sleep(601)
+        failure = (429, {"ret": ["FAIL_SYS_BUSY::private-message"]})
+        assert run("busy", expected="dead_letter") == risk
+        assert len(calls) == 7
+        stats = catalog_requests.traffic_snapshot(storage.read_text(uid, "default", catalog_requests.HISTORY_FILE), REFERENCE)
+        assert [stats["windows"][k]["total"] for k in ("1", "5", "30")] == [1, 1, 7]
+        timer.sleep(1801)
+        assert catalog_requests.traffic_snapshot(history, REFERENCE)["windows"]["30"]["total"] == 0
+    log = output.getvalue()
+    assert all(private not in log for private in ["private-", "fixture-catalog", "900001", "cookie_fingerprint", REFERENCE])
+    requests = [json.loads(line.split(" ", 1)[1]) for line in log.splitlines() if line.startswith("[catalog-request] ")]
+    assert len(requests) == 7 and requests[-2]["platform_code"] == "FAIL_SYS_USER_VALIDATE"
+    assert requests[4]["same_kind_gap_ms"] >= 10000
+    assert requests[-2]["outcome"] == "risk_control" and requests[-2]["http_status"] == 200
+    assert requests[-2]["local_protection_seconds"] == 600
+    assert requests[-1]["outcome"] == "platform_busy" and requests[-1]["http_status"] == 429
+    assert requests[-1]["platform_code"] == "FAIL_SYS_BUSY" and requests[-1]["kind"] == "listing"
+    summary = json.loads(log.splitlines()[-1].split(" ", 1)[1])
+    assert summary["status"] == "failed" and summary["total"] == 1 and summary["stopped_reason"] == "platform_busy"
+    assert shop_sync._safe_platform_code({"ret": ["FAIL_SYS_PRIVATE_ABCDEFGHIJK::private-message"]}) is None
+    db.con.close()
+
+
 def main():
     try:
-        helper_contract(); http_contract(); incremental_contract(); low_request_contract(); image_contract(); progress_contract(); consumer_contract()
-        print("catalog-sync contract: signed synthetic HTTP, serial pacing, profile-only login, incremental 3 pages / 5 details, full 50 pages / 20 details, request counts, partial budget, fail-stop, exact cache ownership, job flags/fencing and legacy preservation passed")
+        helper_contract(); http_contract(); incremental_contract(); low_request_contract(); image_contract(); progress_contract(); consumer_contract(); traffic_contract()
+        print("catalog-sync contract: signed synthetic HTTP, serial pacing, profile-only login, incremental 3 pages / 0 details, full 50 pages / 3 details, request counts, partial budget, fail-stop, exact cache ownership, job flags/fencing and legacy preservation passed")
     finally:
         TEMP.cleanup()
 

@@ -100,6 +100,14 @@ class JobConsumer:
         deferred = self.db.defer_job(int(row["id"]), self.owner, self.poll_seconds)
         return "deferred" if deferred else "lease_lost"
 
+    def _defer_sync(self, row, error):
+        delay = error.retry_after or SYNC_COOLDOWN_SECONDS
+        deferred = self.db.defer_job(int(row["id"]), self.owner, delay)
+        if deferred:
+            print("[shop-sync-wait]", json.dumps({"job_id": int(row["id"]), "account_id": int(row["account_id"]),
+                  "reason": error.code, "retry_after": delay}), flush=True)
+        return "deferred" if deferred else "lease_lost"
+
     def stop(self) -> None:
         self.stop_event.set()
 
@@ -286,8 +294,7 @@ class JobConsumer:
                 SYNC_MAX_SECONDS + 120,
             )
         except ShopSyncError as error:
-            deferred = self.db.defer_job(int(row["id"]), self.owner, error.retry_after or SYNC_COOLDOWN_SECONDS)
-            return "deferred" if deferred else "lease_lost"
+            return self._defer_sync(row, error)
         except ShopSyncPersistenceError as error:
             self._fail(row, error.code, str(error))
             return "failed"
@@ -417,10 +424,7 @@ class JobConsumer:
         except ShopSyncError as error:
             if error.code in {"sync_cooldown", "sync_busy", "risk_cooldown"}:
                 # Local protection is scheduling, not a failed platform call.
-                deferred = self.db.defer_job(
-                    job_id, self.owner, error.retry_after or SYNC_COOLDOWN_SECONDS,
-                )
-                return "deferred" if deferred else "lease_lost"
+                return self._defer_sync(row, error)
             self._fail(row, error.code, str(error))
             return "failed"
         except ShopSyncPersistenceError as error:

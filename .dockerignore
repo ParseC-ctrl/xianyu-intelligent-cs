@@ -7,6 +7,7 @@ node_modules
 backend/.venv
 worker/.venv
 worker/runtime-data
+**/catalog_request_window.json
 .local
 data
 test-results

@@ -108,6 +108,7 @@ from shop_sync import (
     CANONICAL_STATUS_CODES,
     account_ref,
     ShopSyncError,
+    check_sync_circuit,
     clear_connection as clear_shop_connection,
     load_verified_snapshot,
     parse_cookie_header,
@@ -118,6 +119,7 @@ from shop_sync import (
     sync_status_payload,
 )
 from shop_sync_service import ShopConnectionCoordinator, ShopSyncPersistenceError, run_shop_sync_inner
+from catalog_requests import HISTORY_FILE, traffic_snapshot
 from version import RELEASE_CHANNEL, local_release_notes, version_payload
 from update_api import UpdateAPI
 from update_probe import ProbeCoordinator, ProbeError
@@ -2695,6 +2697,7 @@ def _shop_sync_http_error(error: ShopSyncError) -> HTTPException:
         "cookie_incomplete": 400,
         "account_restricted": 422,
         "sync_cooldown": 429,
+        "detail_cooldown": 429,
         "risk_cooldown": 429,
         "platform_busy": 429,
         "risk_control": 422,
@@ -3097,7 +3100,7 @@ def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, co
         cookie = read_secret(user_id, "cookies.txt", key)
         if not cookie:
             raise HTTPException(400, "请先连接闲鱼账号")
-        normalized, _ = parse_cookie_header(cookie)
+        normalized, cookies = parse_cookie_header(cookie)
         fingerprint = hashlib.sha256(normalized.encode()).hexdigest()[:24]
         # A browser refresh, repeated click or scheduler cannot add parallel
         # catalogue jobs for one account. The worker uses existing sync leases.
@@ -3110,18 +3113,33 @@ def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, co
                     raise HTTPException(409, "已有同步任务，请待其完成后再重新检查全部详情")
                 return job
         bucket = int(time.time() // max(SYNC_COOLDOWN_SECONDS, 1))
-        # A fresh click always checks the front of the list. Only a deliberate
-        # continuation (or a selected item) can reuse the previous inventory.
+        # include_details identifies the fenced catalog worker in durable jobs.
+        # Only an explicit full review, continuation or selection may fetch details.
         resume_cached = item_ids is not None
         restart_listing = False
+        images_only = False
         if continue_batch:
             previous = load_verified_snapshot(user_id, key) or {}
             receipt = previous.get("catalog_sync") or {}
             restart_listing = receipt.get("restart_listing") is True
-            if restart_listing:
+            if receipt.get("stopped_reason") == "paused" and receipt.get("resume_item_ids"):
+                item_ids = receipt["resume_item_ids"]
+                resume_cached = True
+            elif receipt.get("stopped_reason") == "paused" and receipt.get("resume_image_ids"):
+                resume_cached = images_only = True
+            elif restart_listing:
                 refresh_all = receipt.get("full_review") is True
-            else:
+            elif receipt.get("full_review") or receipt.get("mode") not in {"listing", "single"}:
                 resume_cached = bool(receipt.get("remaining_pending"))
+        check_sync_circuit()
+        if (refresh_all or resume_cached) and not images_only:
+            try:
+                traffic = traffic_snapshot(read_secret(user_id, HISTORY_FILE, key), account_ref(cookies))
+            except (ValueError, TypeError, OverflowError):
+                raise HTTPException(503, "本地请求统计不可用，已暂停详情查询") from None
+            wait = traffic["detail_wait_seconds"]
+            if wait:
+                raise ShopSyncError("detail_cooldown", f"本店详情查询正在本地冷却，请在 {wait} 秒后手动继续。", wait)
         settings = _catalog_settings(user_id, key)
         options = {"item_ids": item_ids, "refresh_all": refresh_all, "resume_cached": resume_cached}
         digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()[:12]
@@ -3136,6 +3154,9 @@ def _enqueue_catalog_sync(user_id, account, item_ids=None, refresh_all=False, co
         write_secret(user_id, "catalog_sync_settings.json", json.dumps(settings), str(account["account_key"]))
         return job
     except ShopSyncError as error:
+        if error.code in {"detail_cooldown", "risk_cooldown"}:
+            print("[catalog-blocked]", json.dumps({"account_id": int(account["id"]), "reason": error.code,
+                  "retry_after": error.retry_after, "total": 0}), flush=True)
         raise _shop_sync_http_error(error) from None
     finally:
         _release_account_lease(lease, owner)
@@ -3146,6 +3167,13 @@ def get_customer_catalog(user=Depends(Auth.current_user), account=Depends(curren
     _require_permission(user, "automation.ai")
     scope = _ai_scope(user, account)
     snapshot = load_verified_snapshot(user["id"], str(account["account_key"])) or {}
+    key = str(account["account_key"])
+    traffic = None
+    try:
+        _, cookies = parse_cookie_header(read_secret(user["id"], "cookies.txt", key))
+        traffic = traffic_snapshot(read_secret(user["id"], HISTORY_FILE, key), account_ref(cookies))
+    except (ShopSyncError, ValueError, TypeError, OverflowError):
+        pass
     store = ai_service.material_store(*scope)
     products = []
     for item in snapshot.get("products", []):
@@ -3159,7 +3187,7 @@ def get_customer_catalog(user=Depends(Auth.current_user), account=Depends(curren
             "image_urls": item.get("image_urls", []), "sku_check": item.get("sku_check"),
             "knowledge_status": found.get("status", "not_found"), "code": record.get("sku", ""), "color": record.get("color", "")})
     return {"account_identity": _catalog_account_identity(user["id"], str(account["account_key"])), "products": products, "synced_at": snapshot.get("synced_at", ""),
-            "truncated": bool(snapshot.get("truncated")), "catalog_sync": snapshot.get("catalog_sync"),
+            "truncated": bool(snapshot.get("truncated")), "catalog_sync": snapshot.get("catalog_sync"), "traffic": traffic,
             "paused": _catalog_paused(user["id"], str(account["account_key"])),
             "settings": _catalog_settings(user["id"], str(account["account_key"])) if is_platform_admin(user) else None}
 
@@ -3216,8 +3244,16 @@ def pause_customer_catalog(user=Depends(Auth.current_user), account=Depends(curr
 @app.post("/api/bot/catalog/resume")
 def resume_customer_catalog(user=Depends(Auth.current_user), account=Depends(current_shop_account)):
     _require_permission(user, "shop.configure")
-    write_secret(user["id"], "catalog_sync_control.json", json.dumps({"version": 1, "paused": False}), str(account["account_key"]))
-    return _async_job_response(_enqueue_catalog_sync(user["id"], account, continue_batch=True), account)
+    key = str(account["account_key"])
+    paused = _catalog_paused(user["id"], key)
+    write_secret(user["id"], "catalog_sync_control.json", json.dumps({"version": 1, "paused": False}), key)
+    try:
+        job = _enqueue_catalog_sync(user["id"], account, continue_batch=True)
+    except HTTPException as error:
+        if paused and error.status_code == 429:
+            write_secret(user["id"], "catalog_sync_control.json", json.dumps({"version": 1, "paused": True}), key)
+        raise
+    return _async_job_response(job, account)
 
 
 @app.get("/api/bot/catalog/settings")

@@ -339,6 +339,31 @@ def main():
                 assert queued.call_args.kwargs["payload"]["resume_cached"] is False
                 app._enqueue_catalog_sync(1, account, continue_batch=True)
                 assert queued.call_args.kwargs["payload"]["resume_cached"] is True
+                # Cached list-only work never turns into a batch of details, even
+                # on resume. Local quotas include failed calls across sessions.
+                import catalog_requests
+                snapshot = shop_sync.load_verified_snapshot(1)
+                snapshot["catalog_sync"] = {"mode": "listing", "remaining_pending": 1, "status": "ready"}
+                shop_sync.save_snapshot(1, snapshot)
+                now = time.time()
+                app.write_secret(1, catalog_requests.HISTORY_FILE, json.dumps({
+                    "version": 1, "seller": ref, "events": [[now - 340, "listing"], [now - 90, "detail"],
+                                                             [now - 60, "detail"], [now - 30, "detail"]]}), "default")
+                result = client.get("/api/bot/catalog").json()
+                assert result["traffic"]["windows"]["5"]["detail"] == 3
+                assert result["traffic"]["windows"]["30"]["total"] == 4
+                assert ref not in json.dumps(result["traffic"])
+                queued.reset_mock()
+                for options in ({"item_ids": ["101"]}, {"refresh_all": True}):
+                    blocked = client.post("/api/bot/catalog/sync", json=options, headers=headers)
+                    assert blocked.status_code == 429 and blocked.json()["detail"]["code"] == "detail_cooldown"
+                    assert 0 < int(blocked.headers["Retry-After"]) <= 210
+                queued.assert_not_called()
+                for options in ({}, {"continue_batch": True}):
+                    app._enqueue_catalog_sync(1, account, **options)
+                    payload = queued.call_args.kwargs["payload"]
+                    assert not any(payload[k] for k in ("refresh_all", "item_ids", "resume_cached"))
+                assert http.call_count == 1
         # Dedicated startup has no automatic update network tasks.
         with patch.dict(os.environ, {"SAAS_TESTING": "0"}), patch.object(app, "_services_started", False), patch.object(app, "_watchdog_thread", object()), patch.object(app, "maintenance_watcher") as watcher, patch.object(app, "update_api") as updater, patch.object(app, "update_probe") as probe, patch.object(app, "restore_desired_workers"):
             REAL_START_SERVICES()
